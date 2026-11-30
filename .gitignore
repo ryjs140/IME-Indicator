@@ -21,3 +21,9 @@ desktop.ini
 
 # 回收站（按规则移入 .trash 的待删文件）
 .trash/
+
+# 衍生版：审计用的第三方参考仓库与本地探针环境（不进版本库）
+.references/
+.venv/
+.tmp/
+docs/audit/assets/
