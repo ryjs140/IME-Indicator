@@ -86,6 +86,15 @@ WPS 12.1 上四条通用通道全灭（`hwndCaret=0`、`OBJID_CARET` 有壳无�
 
 `[log] level`（默认 off，不建文件）控制写 exe 同目录 `latest.log` 的级别（off/error/warn/info/debug/trace，单文件追加，启动时超 1MB 删掉重写）。`logger.rs` 内置极简 `FileLogger` 实现 `log::Log`，日志来源靠消息前缀定位（`[ime_comp]`、`[caret]`）。轮询型日志（`ime_comp` 的 dlog、main 的 `last_log`）按「内容变化才打」收口，debug 级别不刷盘。
 
+### 设置界面与自启动（settings.rs + autostart.rs）
+
+- 设置窗跑在**托盘主线程的嵌套消息循环**里（`settings::open()` 在 WM_COMMAND 中直接进入），检测/跟随线程照常跑；窗口类 `IMEIndicator_Settings`，`OPEN` 原子防重入
+- 尺寸按 96 DPI 逻辑像素排（客户区 470×444），外框用 `AdjustWindowRectEx` 算，创建后再用 `GetDpiForWindow` 校正 `scale`——`monitor_dpi` 拿不到时靠这步兜底
+- 数据只走 `config_store::update()` + `flush()`；颜色/数字先在界面侧校验，非法项弹框且**不写盘**。"值没变不写盘"是 `patch_text` 的预期行为，不是 bug
+- **自启动不是配置键**：`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下值名 `IME-Indicator`，内容为带引号的 exe 绝对路径；`is_enabled()` 按路径比对，exe 挪目录即视为未开启
+- 控件样式/消息（BS_*/ES_*/BM_*/CB_*/WM_CTLCOLOR*）在 `settings.rs` 顶部写成数值常量——稳定的 winuser.h ABI，别为几个常量去翻 feature
+- ComCtl32 v6 主题由 `assets/app.manifest`（`1 24` 资源）提供；**改完 .rc/manifest 要 touch `build.rs`**，build.rs 没给 .rc 声明 rerun-if-changed，否则资源不重编
+- 设置窗字体固定用本机 `XHei`（缺字体 GDI 自动替换）；静态文字/复选框/按钮在 `WM_CTLCOLORSTATIC|WM_CTLCOLORBTN` 统一刷白底，去掉灰膏药块
 ### IME 读写
 
 - 读（`ime_detector.rs`）：`ImmGetDefaultIMEWnd` + `WM_IME_CONTROL` 问 `IMC_GETOPENSTATUS`/`IMC_GETCONVERSIONMODE`，NATIVE 位 = 中文；`ime_state()` 返回三态，读不到 = 未知
