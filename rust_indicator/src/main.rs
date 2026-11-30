@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod autostart;
 mod caret_detector;
 mod config;
 mod config_store;
@@ -12,6 +13,7 @@ mod ime_switcher;
 mod keyboard;
 mod logger;
 mod overlay;
+mod settings;
 mod state;
 mod tray;
 mod wps_caret;

@@ -24,6 +24,8 @@ const IDM_CONFIG: u32 = 1002;
 const IDM_ABOUT: u32 = 1003;
 const IDM_EXIT: u32 = 1004;
 const IDM_TOGGLE_AUTO: u32 = 1007;
+const IDM_SETTINGS: u32 = 1008;
+const IDM_TOGGLE_AUTOSTART: u32 = 1009;
 
 pub struct TrayManager {
     hwnd: HWND,
@@ -149,6 +151,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                 IDM_TOGGLE_AUTO => {
                     crate::ime_switcher::toggle_auto();
                 }
+                IDM_SETTINGS => {
+                    crate::settings::open();
+                }
+                IDM_TOGGLE_AUTOSTART => {
+                    toggle_autostart();
+                }
                 IDM_ABOUT => {
                     show_about();
                 }
@@ -171,11 +179,34 @@ unsafe fn show_context_menu(hwnd: HWND) {
     } else {
         w!("自动切换：已关闭")
     };
+    let autostart_label = if crate::autostart::is_enabled() {
+        w!("开机自启：已开启")
+    } else {
+        w!("开机自启：已关闭")
+    };
+    let _ = windows::Win32::UI::WindowsAndMessaging::AppendMenuW(
+        menu,
+        windows::Win32::UI::WindowsAndMessaging::MF_STRING,
+        IDM_SETTINGS as usize,
+        w!("设置…"),
+    );
+    let _ = windows::Win32::UI::WindowsAndMessaging::AppendMenuW(
+        menu,
+        windows::Win32::UI::WindowsAndMessaging::MF_SEPARATOR,
+        0,
+        None,
+    );
     let _ = windows::Win32::UI::WindowsAndMessaging::AppendMenuW(
         menu,
         windows::Win32::UI::WindowsAndMessaging::MF_STRING,
         IDM_TOGGLE_AUTO as usize,
         auto_label,
+    );
+    let _ = windows::Win32::UI::WindowsAndMessaging::AppendMenuW(
+        menu,
+        windows::Win32::UI::WindowsAndMessaging::MF_STRING,
+        IDM_TOGGLE_AUTOSTART as usize,
+        autostart_label,
     );
     let _ = windows::Win32::UI::WindowsAndMessaging::AppendMenuW(
         menu,
@@ -231,6 +262,18 @@ unsafe fn show_context_menu(hwnd: HWND) {
     ).unwrap();
     
     let _ = windows::Win32::UI::WindowsAndMessaging::DestroyMenu(menu);
+}
+
+/// 托盘里直接切自启动：只写 HKCU Run（D8），失败弹提示不静默
+fn toggle_autostart() {
+    let turn_on = !crate::autostart::is_enabled();
+    if let Err(e) = crate::autostart::set_enabled(turn_on) {
+        unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK};
+            let text: Vec<u16> = format!("{}", e).encode_utf16().chain(std::iter::once(0)).collect();
+            MessageBoxW(None, PCWSTR(text.as_ptr()), w!("开机自启设置失败"), MB_OK | MB_ICONWARNING);
+        }
+    }
 }
 
 fn open_config() {
