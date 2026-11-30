@@ -50,6 +50,9 @@ const BREAK_MS: u64 = 2_000;
 /// 选区宽度超过它就不认作「折叠的插入符」（物理像素）
 const MAX_CARET_WIDTH: i32 = 8;
 
+/// 传输层故障（超时/断连）时允许沿用旧位置的时长：短于它就别让点闪没
+const STICKY_MS: u64 = 300;
+
 /// VT_DISPATCH（windows-core 的 imp 里没有这个常量）
 const VT_DISPATCH: u16 = 9;
 
@@ -66,7 +69,8 @@ pub fn caret() -> Option<(i32, i32, i32)> {
     }
     let client = client();
     if now_ms() < client.break_until.load(Ordering::Relaxed) {
-        return None;
+        // 熔断期：能顶就顶一会儿，否则点会在 2 s 里整颗消失
+        return client.sticky();
     }
 
     let seq = client.seq.fetch_add(1, Ordering::Relaxed) + 1;
@@ -82,12 +86,16 @@ pub fn caret() -> Option<(i32, i32, i32)> {
         match rx.recv_timeout(left) {
             Ok(res) if res.seq == seq => {
                 client.timeouts.store(0, Ordering::Relaxed);
+                if let Some(pos) = res.pos {
+                    client.set_good(pos);
+                }
                 return res.pos;
             }
             // 迟到/过期的响应：序号对不上，丢弃继续等
             Ok(_) => continue,
             Err(RecvTimeoutError::Timeout) => {
                 let n = client.timeouts.fetch_add(1, Ordering::Relaxed) + 1;
+                log::debug!("[wps_com] 单次超时 {} ms（第 {} 次）", QUERY_TIMEOUT_MS, n);
                 if n >= TIMEOUT_LIMIT {
                     client
                         .break_until
@@ -98,9 +106,9 @@ pub fn caret() -> Option<(i32, i32, i32)> {
                     }
                     log::warn!("[wps_com] 连续超时，熔断 2s");
                 }
-                return None;
+                return client.sticky();
             }
-            Err(RecvTimeoutError::Disconnected) => return None,
+            Err(RecvTimeoutError::Disconnected) => return client.sticky(),
         }
     }
 }
@@ -138,6 +146,25 @@ struct Client {
     seq: AtomicU64,
     timeouts: AtomicU32,
     break_until: AtomicU64,
+    /// 最近一次成功的位置 + 时间戳。只用于**超时/熔断**这种传输层故障时顶上，
+    /// 避免 WPS 偶尔一次调用卡住就把整颗点闪没；语义性失败（无文档、选区）不顶。
+    last_good: Mutex<Option<((i32, i32, i32), u64)>>,
+}
+
+impl Client {
+    fn sticky(&self) -> Option<(i32, i32, i32)> {
+        let g = self.last_good.lock().ok()?;
+        match *g {
+            Some((pos, t)) if now_ms().saturating_sub(t) <= STICKY_MS => Some(pos),
+            _ => None,
+        }
+    }
+
+    fn set_good(&self, pos: (i32, i32, i32)) {
+        if let Ok(mut g) = self.last_good.lock() {
+            *g = Some((pos, now_ms()));
+        }
+    }
 }
 
 static WORKER_TID: AtomicU32 = AtomicU32::new(0);
@@ -156,6 +183,7 @@ fn client() -> &'static Client {
             seq: AtomicU64::new(0),
             timeouts: AtomicU32::new(0),
             break_until: AtomicU64::new(0),
+            last_good: Mutex::new(None),
         }
     })
 }
@@ -186,7 +214,13 @@ fn query(app: &mut Option<IDispatch>) -> Option<(i32, i32, i32)> {
     let root = match app.clone() {
         Some(a) => a,
         None => {
-            let a = acquire_app()?;
+            let a = match acquire_app() {
+                Some(a) => a,
+                None => {
+                    log::debug!("[wps_com] GetActiveObject 失败（WPS 可能正在退出/无实例）");
+                    return None;
+                }
+            };
             *app = Some(a.clone());
             a
         }
@@ -197,21 +231,48 @@ fn query(app: &mut Option<IDispatch>) -> Option<(i32, i32, i32)> {
         Some(d) => d,
         None => {
             *app = None;
+            log::debug!("[wps_com] ActiveDocument 不可用（无文档或缓存失效）");
             return None;
         }
     };
     // WPS 12 上 Application.ActiveWindow / Application.Selection 都返回 E_FAIL，
     // 必须从 Document 往下走。文档窗口不是前台时 `ActiveWindow` 也可能失败，
     // 再退一步用 `Windows.Item(1)`（集合里的第一个窗口，就是文档窗口本身）
-    let win = get_disp(&doc, "ActiveWindow")
-        .or_else(|| get_disp(&doc, "Windows").and_then(|ws| get_disp_index(&ws, "Item", 1)))?;
-    let sel = get_disp(&win, "Selection")?;
-    let range = get_disp(&sel, "Range")?;
+    let win = match get_disp(&doc, "ActiveWindow")
+        .or_else(|| get_disp(&doc, "Windows").and_then(|ws| get_disp_index(&ws, "Item", 1)))
+    {
+        Some(w) => w,
+        None => {
+            log::debug!("[wps_com] ActiveWindow / Windows.Item(1) 都拿不到");
+            return None;
+        }
+    };
+    let sel = match get_disp(&win, "Selection") {
+        Some(s) => s,
+        None => {
+            log::debug!("[wps_com] Window.Selection 拿不到");
+            return None;
+        }
+    };
+    let range = match get_disp(&sel, "Range") {
+        Some(r) => r,
+        None => {
+            log::debug!("[wps_com] Selection.Range 拿不到");
+            return None;
+        }
+    };
 
-    let (left, top, width, height) = get_point(&win, &range)?;
-    // 折叠光标：WPS 实测 Width 可能为 0、Height 是行高（200% DPI 下约 106）；
+    let (left, top, width, height) = match get_point(&win, &range) {
+        Some(v) => v,
+        None => {
+            log::debug!("[wps_com] GetPoint 调用失败");
+            return None;
+        }
+    };
+    // 折叠光标：WPS 实测 Width 可能为 0、Height 是行高（200% DPI 下约 65~106）；
     // 宽出一截说明是选区，不当作插入符
     if !(-1..=MAX_CARET_WIDTH).contains(&width) || height <= 0 || height > 400 {
+        log::debug!("[wps_com] 判定失败 w={} h={}", width, height);
         return None;
     }
     Some((left, top, height))

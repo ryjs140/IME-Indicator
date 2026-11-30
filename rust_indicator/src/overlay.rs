@@ -165,21 +165,16 @@ impl IndicatorOverlay {
     ) -> bool {
         let style = self.style.get();
         let dpi = monitor_dpi(x, y);
-
-        // 配置值按 96 DPI 逻辑像素定义，按所在屏 DPI 换算为物理像素。
-        // 直径强制取偶数：圆心才能精确落在整像素边界上（见模块注释）
-        let scale = dpi as f32 / 96.0;
-        let px = ((((style.size as f32 * scale).round() as i32).max(2) + 1) & !1).max(2);
-        let off_x = (style.offset_x as f32 * scale).round() as i32;
-        let off_y = (style.offset_y as f32 * scale).round() as i32;
         let color = style.color_for(state);
-
-        // 垂直锚点 = 插入符行盒中线（2026-11-30 修）：上游用 y + caret_h 锚在行盒底，
-        // 而 h 是**行高**不是字高——WPS 实测行盒 106 px、字形只占约 60 px，圆点被顶到
-        // 行底，比字形下缘还低 20 多 px，肉眼看就是"圆点掉到下一行去了"。中线锚点在
-        // 行高恰好等于插入符高度（记事本等）时也仍然居中，不依赖 h 的语义。
-        let dest_x = x + off_x - px / 2;
-        let dest_y = y + caret_h / 2 + off_y - px / 2;
+        let (dest_x, dest_y, px) = dot_geometry(
+            x,
+            y,
+            caret_h,
+            dpi,
+            style.size,
+            style.offset_x,
+            style.offset_y,
+        );
 
         let key = (dest_x, dest_y, px, color);
         if self.last_frame.get() == Some(key) {
@@ -319,6 +314,43 @@ impl Drop for IndicatorOverlay {
     fn drop(&mut self) {
         self.cleanup();
     }
+}
+
+// ============================================================================
+// 定位几何（纯函数，可单测）
+// ============================================================================
+
+/// 参与垂直定位的插入符高度上限（96 DPI 逻辑像素）。
+///
+/// 很多程序（WPS 尤其）报的 `caret_h` 是**行高**：同一份 11pt 文档实测 65~106 px，
+/// 行距一改数字就变，拿它算圆心会让圆点随行高上下漂。夹到典型字高上限后，
+/// 行距再大也不再往下坠；而记事本这类 `h` 本来就是插入符条高度的程序不受影响。
+pub const MAX_VISUAL_CARET_H: i32 = 24;
+
+/// 由插入符位置算圆点窗口的左上角与物理直径。
+///
+/// - 直径按 96 DPI 逻辑值 × 所在屏缩放后**强制偶数**，圆心才能压在整像素边界上；
+/// - 水平：圆心压在插入符 x（即插入符条左缘）；
+/// - 垂直：圆心落在 `min(caret_h, 24 逻辑px)` 的中线，不随行高漂。
+pub fn dot_geometry(
+    x: i32,
+    y: i32,
+    caret_h: i32,
+    dpi: u32,
+    size: i32,
+    offset_x: i32,
+    offset_y: i32,
+) -> (i32, i32, i32) {
+    let scale = dpi as f32 / 96.0;
+    let px = ((((size as f32 * scale).round() as i32).max(2) + 1) & !1).max(2);
+    let off_x = (offset_x as f32 * scale).round() as i32;
+    let off_y = (offset_y as f32 * scale).round() as i32;
+    let vis_h = caret_h
+        .min((MAX_VISUAL_CARET_H as f32 * scale).round() as i32)
+        .max(2);
+    let dest_x = x + off_x - px / 2;
+    let dest_y = y + vis_h / 2 + off_y - px / 2;
+    (dest_x, dest_y, px)
 }
 
 // ============================================================================
@@ -486,5 +518,22 @@ mod tests {
         assert_eq!(s.color_for(IndicatorState::Chinese), 0xFF112233);
         assert_eq!(s.color_for(IndicatorState::English), 0xFF445566);
         assert_eq!(s.color_for(IndicatorState::Caps), 0xFF778899);
+    }
+
+    #[test]
+    fn line_height_does_not_shift_dot() {
+        // 200% DPI：WPS 同一份 11pt 文档实测 h=65~106，夹到 24 逻辑 px(48) 后圆心相同
+        let a = dot_geometry(1000, 500, 65, 192, 8, 0, 2);
+        let b = dot_geometry(1000, 500, 106, 192, 8, 0, 2);
+        assert_eq!(a, b, "行高变化不得移动圆点");
+        // 直径 8 逻辑 → 16 物理；圆心 (1000, 500+24+4=528) → 左上 (992, 520)
+        assert_eq!(a, (992, 520, 16));
+    }
+
+    #[test]
+    fn normal_caret_height_still_centered() {
+        // 100% DPI、h=16 的普通插入符：不夹，圆心 = y + 8
+        let (dx, dy, px) = dot_geometry(100, 200, 16, 96, 8, 0, 0);
+        assert_eq!((dx, dy, px), (96, 204, 8));
     }
 }
