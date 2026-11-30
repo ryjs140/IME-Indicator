@@ -27,3 +27,5 @@ desktop.ini
 .venv/
 .tmp/
 docs/audit/assets/
+
+dist/
