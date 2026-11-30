@@ -47,6 +47,7 @@ const CBS_DROPDOWNLIST: u32 = 0x0003;
 const SS_LEFT: u32 = 0x0000;
 const WM_CTLCOLORBTN: u32 = 0x0135;
 const SS_CENTERIMAGE: u32 = 0x0200;
+const WS_BORDER: u32 = 0x0080_0000; // 输入框描边，否则白底 EDIT 看起来就是一段普通文字
 const BM_SETCHECK: u32 = 0x00F1;
 const BM_GETCHECK: u32 = 0x00F0;
 const BST_CHECKED: usize = 1;
@@ -348,20 +349,20 @@ unsafe fn build_controls(hwnd: HWND, ui: &mut Ui) {
     push(ctl(hwnd, w!("BUTTON"), "英文显示", BS_AUTOCHECKBOX, (px(196, s), px(28, s), px(90, s), px(22, s)), ID_CARET_EN, f));
     push(ctl(hwnd, w!("BUTTON"), "大写显示", BS_AUTOCHECKBOX, (px(296, s), px(28, s), px(90, s), px(22, s)), ID_CARET_CAPS, f));
 
-    push(ctl(hwnd, w!("STATIC"), "颜色", SS_LEFT, (px(22, s), px(60, s), px(40, s), px(20, s)), 0, f));
+    push(ctl(hwnd, w!("STATIC"), "颜色", SS_LEFT | SS_CENTERIMAGE, (px(22, s), px(56, s), px(40, s), px(23, s)), 0, f));
     push(ctl(hwnd, w!("STATIC"), "●", SS_LEFT | SS_CENTERIMAGE, (px(62, s), px(58, s), px(18, s), px(20, s)), SW_CARET_CN, f));
-    push(ctl(hwnd, w!("EDIT"), "", ES_AUTOHSCROLL, (px(82, s), px(56, s), px(86, s), px(23, s)), ID_CARET_COLOR_CN, f));
+    push(ctl(hwnd, w!("EDIT"), "", ES_AUTOHSCROLL | WS_BORDER, (px(82, s), px(56, s), px(86, s), px(23, s)), ID_CARET_COLOR_CN, f));
     push(ctl(hwnd, w!("STATIC"), "●", SS_LEFT | SS_CENTERIMAGE, (px(178, s), px(58, s), px(18, s), px(20, s)), SW_CARET_EN, f));
-    push(ctl(hwnd, w!("EDIT"), "", ES_AUTOHSCROLL, (px(198, s), px(56, s), px(86, s), px(23, s)), ID_CARET_COLOR_EN, f));
+    push(ctl(hwnd, w!("EDIT"), "", ES_AUTOHSCROLL | WS_BORDER, (px(198, s), px(56, s), px(86, s), px(23, s)), ID_CARET_COLOR_EN, f));
     push(ctl(hwnd, w!("STATIC"), "●", SS_LEFT | SS_CENTERIMAGE, (px(294, s), px(58, s), px(18, s), px(20, s)), SW_CARET_CAPS, f));
-    push(ctl(hwnd, w!("EDIT"), "", ES_AUTOHSCROLL, (px(314, s), px(56, s), px(86, s), px(23, s)), ID_CARET_COLOR_CAPS, f));
+    push(ctl(hwnd, w!("EDIT"), "", ES_AUTOHSCROLL | WS_BORDER, (px(314, s), px(56, s), px(86, s), px(23, s)), ID_CARET_COLOR_CAPS, f));
 
-    push(ctl(hwnd, w!("STATIC"), "大小", SS_LEFT, (px(22, s), px(94, s), px(34, s), px(20, s)), 0, f));
-    push(ctl(hwnd, w!("EDIT"), "", ES_AUTOHSCROLL | ES_NUMBER, (px(56, s), px(90, s), px(46, s), px(23, s)), ID_CARET_SIZE, f));
-    push(ctl(hwnd, w!("STATIC"), "偏移X", SS_LEFT, (px(114, s), px(94, s), px(44, s), px(20, s)), 0, f));
-    push(ctl(hwnd, w!("EDIT"), "", ES_AUTOHSCROLL, (px(158, s), px(90, s), px(46, s), px(23, s)), ID_CARET_OFF_X, f));
-    push(ctl(hwnd, w!("STATIC"), "偏移Y", SS_LEFT, (px(216, s), px(94, s), px(44, s), px(20, s)), 0, f));
-    push(ctl(hwnd, w!("EDIT"), "", ES_AUTOHSCROLL, (px(260, s), px(90, s), px(46, s), px(23, s)), ID_CARET_OFF_Y, f));
+    push(ctl(hwnd, w!("STATIC"), "大小", SS_LEFT | SS_CENTERIMAGE, (px(22, s), px(90, s), px(34, s), px(23, s)), 0, f));
+    push(ctl(hwnd, w!("EDIT"), "", ES_AUTOHSCROLL | ES_NUMBER | WS_BORDER, (px(60, s), px(90, s), px(46, s), px(23, s)), ID_CARET_SIZE, f));
+    push(ctl(hwnd, w!("STATIC"), "偏移X", SS_LEFT | SS_CENTERIMAGE, (px(114, s), px(90, s), px(44, s), px(23, s)), 0, f));
+    push(ctl(hwnd, w!("EDIT"), "", ES_AUTOHSCROLL | WS_BORDER, (px(162, s), px(90, s), px(46, s), px(23, s)), ID_CARET_OFF_X, f));
+    push(ctl(hwnd, w!("STATIC"), "偏移Y", SS_LEFT | SS_CENTERIMAGE, (px(216, s), px(90, s), px(44, s), px(23, s)), 0, f));
+    push(ctl(hwnd, w!("EDIT"), "", ES_AUTOHSCROLL | WS_BORDER, (px(264, s), px(90, s), px(46, s), px(23, s)), ID_CARET_OFF_Y, f));
     push(ctl(hwnd, w!("STATIC"), "（96 DPI 逻辑像素，颜色格式 #RRGGBBAA）", SS_LEFT, (px(22, s), px(122, s), px(420, s), px(20, s)), 0, f));
 
     // 组 2：鼠标指示器
@@ -372,26 +373,26 @@ unsafe fn build_controls(hwnd: HWND, ui: &mut Ui) {
     push(ctl(hwnd, w!("BUTTON"), "英文显示", BS_AUTOCHECKBOX, (px(196, s), px(y0 + 22, s), px(90, s), px(22, s)), ID_MOUSE_EN, f));
     push(ctl(hwnd, w!("BUTTON"), "大写显示", BS_AUTOCHECKBOX, (px(296, s), px(y0 + 22, s), px(90, s), px(22, s)), ID_MOUSE_CAPS, f));
 
-    push(ctl(hwnd, w!("STATIC"), "颜色", SS_LEFT, (px(22, s), px(y0 + 54, s), px(40, s), px(20, s)), 0, f));
+    push(ctl(hwnd, w!("STATIC"), "颜色", SS_LEFT | SS_CENTERIMAGE, (px(22, s), px(y0 + 50, s), px(40, s), px(23, s)), 0, f));
     push(ctl(hwnd, w!("STATIC"), "●", SS_LEFT | SS_CENTERIMAGE, (px(62, s), px(y0 + 52, s), px(18, s), px(20, s)), SW_MOUSE_CN, f));
-    push(ctl(hwnd, w!("EDIT"), "", ES_AUTOHSCROLL, (px(82, s), px(y0 + 50, s), px(86, s), px(23, s)), ID_MOUSE_COLOR_CN, f));
+    push(ctl(hwnd, w!("EDIT"), "", ES_AUTOHSCROLL | WS_BORDER, (px(82, s), px(y0 + 50, s), px(86, s), px(23, s)), ID_MOUSE_COLOR_CN, f));
     push(ctl(hwnd, w!("STATIC"), "●", SS_LEFT | SS_CENTERIMAGE, (px(178, s), px(y0 + 52, s), px(18, s), px(20, s)), SW_MOUSE_EN, f));
-    push(ctl(hwnd, w!("EDIT"), "", ES_AUTOHSCROLL, (px(198, s), px(y0 + 50, s), px(86, s), px(23, s)), ID_MOUSE_COLOR_EN, f));
+    push(ctl(hwnd, w!("EDIT"), "", ES_AUTOHSCROLL | WS_BORDER, (px(198, s), px(y0 + 50, s), px(86, s), px(23, s)), ID_MOUSE_COLOR_EN, f));
     push(ctl(hwnd, w!("STATIC"), "●", SS_LEFT | SS_CENTERIMAGE, (px(294, s), px(y0 + 52, s), px(18, s), px(20, s)), SW_MOUSE_CAPS, f));
-    push(ctl(hwnd, w!("EDIT"), "", ES_AUTOHSCROLL, (px(314, s), px(y0 + 50, s), px(86, s), px(23, s)), ID_MOUSE_COLOR_CAPS, f));
+    push(ctl(hwnd, w!("EDIT"), "", ES_AUTOHSCROLL | WS_BORDER, (px(314, s), px(y0 + 50, s), px(86, s), px(23, s)), ID_MOUSE_COLOR_CAPS, f));
 
-    push(ctl(hwnd, w!("STATIC"), "大小", SS_LEFT, (px(22, s), px(y0 + 88, s), px(34, s), px(20, s)), 0, f));
-    push(ctl(hwnd, w!("EDIT"), "", ES_AUTOHSCROLL | ES_NUMBER, (px(56, s), px(y0 + 84, s), px(46, s), px(23, s)), ID_MOUSE_SIZE, f));
-    push(ctl(hwnd, w!("STATIC"), "偏移X", SS_LEFT, (px(114, s), px(y0 + 88, s), px(44, s), px(20, s)), 0, f));
-    push(ctl(hwnd, w!("EDIT"), "", ES_AUTOHSCROLL, (px(158, s), px(y0 + 84, s), px(46, s), px(23, s)), ID_MOUSE_OFF_X, f));
-    push(ctl(hwnd, w!("STATIC"), "偏移Y", SS_LEFT, (px(216, s), px(y0 + 88, s), px(44, s), px(20, s)), 0, f));
-    push(ctl(hwnd, w!("EDIT"), "", ES_AUTOHSCROLL, (px(260, s), px(y0 + 84, s), px(46, s), px(23, s)), ID_MOUSE_OFF_Y, f));
+    push(ctl(hwnd, w!("STATIC"), "大小", SS_LEFT | SS_CENTERIMAGE, (px(22, s), px(y0 + 84, s), px(34, s), px(23, s)), 0, f));
+    push(ctl(hwnd, w!("EDIT"), "", ES_AUTOHSCROLL | ES_NUMBER | WS_BORDER, (px(60, s), px(y0 + 84, s), px(46, s), px(23, s)), ID_MOUSE_SIZE, f));
+    push(ctl(hwnd, w!("STATIC"), "偏移X", SS_LEFT | SS_CENTERIMAGE, (px(114, s), px(y0 + 84, s), px(44, s), px(23, s)), 0, f));
+    push(ctl(hwnd, w!("EDIT"), "", ES_AUTOHSCROLL | WS_BORDER, (px(162, s), px(y0 + 84, s), px(46, s), px(23, s)), ID_MOUSE_OFF_X, f));
+    push(ctl(hwnd, w!("STATIC"), "偏移Y", SS_LEFT | SS_CENTERIMAGE, (px(216, s), px(y0 + 84, s), px(44, s), px(23, s)), 0, f));
+    push(ctl(hwnd, w!("EDIT"), "", ES_AUTOHSCROLL | WS_BORDER, (px(264, s), px(y0 + 84, s), px(46, s), px(23, s)), ID_MOUSE_OFF_Y, f));
 
     // 组 3：其它
     push(ctl(hwnd, w!("BUTTON"), "其它", BS_GROUPBOX, (px(10, s), px(310, s), px(450, s), px(86, s)), 0, f));
     push(ctl(hwnd, w!("BUTTON"), "自动切换输入法", BS_AUTOCHECKBOX, (px(22, s), px(332, s), px(130, s), px(22, s)), ID_AUTOSWITCH, f));
     push(ctl(hwnd, w!("BUTTON"), "开机自启", BS_AUTOCHECKBOX, (px(170, s), px(332, s), px(100, s), px(22, s)), ID_AUTOSTART, f));
-    push(ctl(hwnd, w!("STATIC"), "日志级别", SS_LEFT, (px(22, s), px(366, s), px(60, s), px(20, s)), 0, f));
+    push(ctl(hwnd, w!("STATIC"), "日志级别", SS_LEFT | SS_CENTERIMAGE, (px(22, s), px(363, s), px(60, s), px(23, s)), 0, f));
     push(ctl(hwnd, w!("COMBOBOX"), "", CBS_DROPDOWNLIST, (px(86, s), px(362, s), px(90, s), px(200, s)), ID_LOG_LEVEL, f));
 
     // 按钮与状态
