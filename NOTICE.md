@@ -9,6 +9,7 @@
 - 来源：https://github.com/HaujetZhao/IME-Indicator
 - 基线版本：`v0.10.0`，提交 `c566b77c13cacd70a9f50b10028895151f90aa93`（2026-11-30）
 - 许可状态：**上游仓库未提供 LICENSE 文件**，GitHub 元数据中 `license` 为空。本衍生版在取得作者书面许可前**不对外分发**（详见 `docs/audit/01-审计报告.md` 第 2 节）。
+- 授权流程与操作边界：授权请求草稿见 `docs/legal/01-授权请求草稿.md`，可做/不可做清单见 `docs/legal/02-权限边界.md`。
 
 ## 参考项目（仅参考技术思路，未复制代码）
 
