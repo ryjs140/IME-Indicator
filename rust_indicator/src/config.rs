@@ -93,17 +93,7 @@ impl Default for Config {
             // ime_comp（2026-11）纳入 methods 调序，Zed 等自绘应用在 uia_empty_edit 之前注入；
             // uia_empty_edit 空文档兜底（2026-11）：微信空输入框全路死，补控件左上角。
             // wps_com（2026-11-30）排第一：WPS 前台时命中即短路，其他程序只多一次类名比较。
-            caret_methods: [
-                "wps_com",
-                "gui_info",
-                "msaa_caret",
-                "uia_selection",
-                "ime_comp",
-                "uia_empty_edit",
-            ]
-            .iter()
-            .map(|s| s.to_string())
-            .collect(),
+            caret_methods: default_caret_methods(),
 
             mouse_enable: false,
             mouse_show_cn: false,
@@ -342,6 +332,11 @@ pub fn parse_text(text: &str) -> (Config, Vec<String>) {
         let list = parse_str_list(v);
         if list.is_empty() {
             errors.push("[caret.methods] 不能为空（空 = 关闭全部检测通道）".into());
+        } else if list == LEGACY_DEFAULT_METHODS {
+            // 旧版默认清单（v0.10.0，没有 wps_com）原样保留在文件里，但内存改用新默认：
+            // 与旧默认逐字相同 = 没有自定义过，只是文件生成得早。**不写盘**，
+            // 用户一旦自己改过顺序/增删通道，就完全按他的来
+            config.caret_methods = default_caret_methods();
         } else {
             config.caret_methods = list;
         }
@@ -709,6 +704,30 @@ pub fn patch_text(original: &str, cfg: &Config) -> (String, usize) {
 // 全局访问（权威状态在 config_store）
 // ============================================================================
 
+/// 旧版（v0.10.0）的默认 methods 清单：逐字相同视为"没自定义过"，内存升级为新默认
+const LEGACY_DEFAULT_METHODS: [&str; 5] = [
+    "gui_info",
+    "msaa_caret",
+    "uia_selection",
+    "ime_comp",
+    "uia_empty_edit",
+];
+
+/// 当前默认检测链（wps_com 置首）
+fn default_caret_methods() -> Vec<String> {
+    [
+        "wps_com",
+        "gui_info",
+        "msaa_caret",
+        "uia_selection",
+        "ime_comp",
+        "uia_empty_edit",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
 pub fn get() -> Arc<Config> {
     crate::config_store::snapshot()
 }
@@ -880,6 +899,27 @@ size = 4
         assert!(!cfg.caret_show_cn);
         assert!(cfg.caret_show_caps);
         assert_eq!(cfg.caret_methods, vec!["gui_info".to_string()]);
+    }
+
+    #[test]
+    fn legacy_default_methods_migrate_in_memory_only() {
+        // 旧默认清单逐字相同 → 视为"没自定义过"，内存升级为含 wps_com 的新默认
+        let text = generate_template().replace(
+            r#"methods = ["wps_com", "gui_info", "msaa_caret", "uia_selection", "ime_comp", "uia_empty_edit"]"#,
+            r#"methods = ["gui_info", "msaa_caret", "uia_selection", "ime_comp", "uia_empty_edit"]"#,
+        );
+        let (cfg, errors) = parse_text(&text);
+        assert!(errors.is_empty());
+        assert_eq!(cfg.caret_methods.first().unwrap(), "wps_com");
+
+        // 只把 wps_com 删掉（顺序有别）属于自定义，原样保留
+        let custom = generate_template().replace(
+            r#"["wps_com", "gui_info", "msaa_caret", "uia_selection", "ime_comp", "uia_empty_edit"]"#,
+            r#"["msaa_caret", "gui_info", "uia_selection", "ime_comp", "uia_empty_edit"]"#,
+        );
+        let (cfg2, _) = parse_text(&custom);
+        assert_eq!(cfg2.caret_methods.first().unwrap(), "msaa_caret");
+        assert!(!cfg2.caret_methods.iter().any(|m| m == "wps_com"));
     }
 
     #[test]

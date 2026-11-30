@@ -174,8 +174,12 @@ impl IndicatorOverlay {
         let off_y = (style.offset_y as f32 * scale).round() as i32;
         let color = style.color_for(state);
 
+        // 垂直锚点 = 插入符行盒中线（2026-11-30 修）：上游用 y + caret_h 锚在行盒底，
+        // 而 h 是**行高**不是字高——WPS 实测行盒 106 px、字形只占约 60 px，圆点被顶到
+        // 行底，比字形下缘还低 20 多 px，肉眼看就是"圆点掉到下一行去了"。中线锚点在
+        // 行高恰好等于插入符高度（记事本等）时也仍然居中，不依赖 h 的语义。
         let dest_x = x + off_x - px / 2;
-        let dest_y = y + caret_h + off_y - px / 2;
+        let dest_y = y + caret_h / 2 + off_y - px / 2;
 
         let key = (dest_x, dest_y, px, color);
         if self.last_frame.get() == Some(key) {

@@ -14,6 +14,7 @@ mod logger;
 mod overlay;
 mod state;
 mod tray;
+mod wps_caret;
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;

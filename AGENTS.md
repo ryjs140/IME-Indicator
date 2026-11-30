@@ -14,6 +14,8 @@ cargo build --release
 
 # 测试（纯逻辑：配置层 TOML 解析/校验/保注释写回，state 三态查表，overlay 圆点光栅化）
 cargo test
+# WPS COM 真机测试（默认 ignored；需 WPS 打开 .tmp\wps-caret-test.docx）
+cargo test -- --ignored wps_com_reports_caret --nocapture
 ```
 
 **工具链坑（必看）**：本机 `cargo` 不在 PATH，`link.exe` 也不在——必须先进 VS 环境：
@@ -55,6 +57,7 @@ UI/动态画面的体验验收由用户本人来做，代理不做。
 
 按 `config.toml` `[caret] methods` 顺序（默认即优先级，不列入 = 不启用）：
 
+0. `wps_com`：WPS 文字专路（`wps_caret.rs`，见下节）。**前置门控**：前台进程不是 `wps.exe` 直接返回 None，其他程序只多一次不区分大小写的比较
 1. `gui_info`：`GetGUIThreadInfo.hwndCaret`——过滤 (0,0) 1x1 占位 caret（Tk/微信），覆盖记事本等原生控件
 2. `msaa_caret`：`AccessibleObjectFromWindow(OBJID_CARET)` + INVISIBLE 位判定（Chromium 焦点离开后仍报旧位置），覆盖 VS Code/Edge
 3. `uia_selection`：UIA TextPattern `GetSelection` 包围盒取右缘；无选区时退化区间扩一个字符格（NVDA 同款），用 `CompareEndpoints` 判插入点在格左缘还是右缘。覆盖 Listary 自绘控件、Windows Terminal（WT 无 TextPattern2）
@@ -68,6 +71,16 @@ UI/动态画面的体验验收由用户本人来做，代理不做。
 **触发边界**：`methods` 里列入 `ime_comp` 才启用；轮到该路尝试且前台进程命中 `[ime_comp] match` 名单（默认 `zed.exe`）才注入——GPUI/Zed 自绘应用常规检测全灭，唯一可靠位置在目标进程内的 IME 组合窗（CFS_POINT，焦点窗口客户区坐标，y 含半行高）。名单是注入安全边界，与 methods 顺序两层独立。注入失败静默返回 None，杀软可能拦截。
 
 **常驻模型**：payload_ime.dll（cdylib，经 build.rs 嵌套构建并 `include_bytes!` 内嵌）注入一次即常驻目标进程，每 50ms 按指示器写入的 hwnd 采样 `ImmGetContext` 直连读（跨线程直连可行性已验证：与挂 `WH_CALLWNDPROC` 钩子读到的坐标完全一致，实测结论沉淀在 `ime_comp.rs` 与 `payload_ime/src/lib.rs` 头注释；`WM_IME_CONTROL` 通道不携带位置，不可用）；指示器侧每拍 `WaitForSingleObject` 验活（缓存按目标 pid 存多条，多目标互不重注），目标死亡内核自动回收、句柄置有信号触发重注入，payload 靠同一句柄当退出哨兵，`FreeLibraryAndExitThread` 自卸载。共享段按目标进程命名 `Local\ime_indicator_comp_{pid}`，双侧经 `#[path]` 引同一布局文件（`payload_ime/src/shm.rs`，奇偶 seqlock 原子协议），改布局两侧同步重编。
+
+### WPS COM 取位路（wps_caret.rs）
+
+WPS 12.1 上四条通用通道全灭（`hwndCaret=0`、`OBJID_CARET` 有壳无体、`_WwB` 无 TextPattern、`ImmGetContext(_WwG)=0` 走 TSF），只能读 COM 对象模型：
+
+- 链：`CLSIDFromProgID("KWPS.Application")` → **`GetActiveObject`**（不用 `CoCreateInstance`，会拉起新实例）→ `ActiveDocument` → `ActiveWindow`（失败再退 `Windows.Item(1)`）→ `Selection.Range.GetPoint`。**`Application.Selection`/`Application.ActiveWindow` 在 WPS 12 返回 `E_FAIL`，必须从 `Document` 进**
+- `GetPoint` 5 参倒序 `DISPPARAMS`（`[0]=Range(VT_DISPATCH)`，后四为 `VT_BYREF|VT_I4`），返回**屏幕物理像素**；`width` 允许 0（折叠光标），`-1..=8`、`height` 1..=400 之外判无效
+- **引用计数坑**：从 `VARIANT` 取 `IDispatch` 必须 `from_raw` → `clone()`(+1) → `mem::forget(原实例)`，让 `VariantClear` 收自己那份；直接 `drop()` 会少一，表现为 `0x800401FD CO_E_OBJNOTCONNECTED` 后跟访问冲突
+- 线程：常驻 STA 线程 + `CoEnableCallCancellation`，"发请求 + 等 120ms"，超时 `CoCancelCall` 取消并按 seq 丢弃迟到结果；连续 3 次超时熔断 2s；只在首次真正需要时建线程（`OnceLock<Client>`），**不无限建线程/不强杀/不无限重试**（D5）
+- 该路无自动化断言（`#[ignore]` 的真机测试 `wps_com_reports_caret` 例外，需 WPS 打开 `.tmp/wps-caret-test.docx`）
 
 ### 日志（log）
 
@@ -92,6 +105,7 @@ v0.11 起配置是**单一权威状态**，不要绕开它直接读文件：
 - `config_watch.rs`：单线程 100 ms 一拍，管「防抖写盘」+「外部改动重载」（mtime+len → 等 300 ms 稳定 → 校验）。
 - `config.rs`：只做「文本 ↔ 结构体」+ 路径。解析器零依赖手写；**缺键只在内存补默认，启动不写盘**（旧版行为是整模板重写，会吃掉注释——已废弃）。写盘走 `patch_text`：只改值不同的键，保留注释/未知键/键序/CRLF，临时文件 + `MoveFileExW` 原子替换。
 - 校验失败（空文件、无 section、值类型错）→ 保留上一份有效配置 + 记 `[config] 重载被拒`，不崩溃。
+- `[caret] methods` 有一处**内存内迁移**：清单与 v0.10.0 旧默认逐字相同（= 没自定义过）时换成含 `wps_com` 的新默认；**不写盘**，用户改过顺序/增删就完全按他的来。
 - 各线程每拍比较 `config_store::version()`，变了重新 `snapshot()`；**不要新增第二份配置缓存**。
 
 注意 `rust_indicator/config.toml`、`latest.log` 已被 gitignore。

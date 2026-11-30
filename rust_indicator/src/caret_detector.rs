@@ -37,6 +37,8 @@ pub enum DetectionSource {
     UiaSelection,
     UiaEmptyEdit,
     ImeComp,
+    /// WPS 文字专用：COM 对象模型（Application → Document → Window → Selection → GetPoint）
+    WpsCom,
     None,
 }
 
@@ -49,6 +51,7 @@ impl DetectionSource {
             "uia_selection" => Some(DetectionSource::UiaSelection),
             "ime_comp" => Some(DetectionSource::ImeComp),
             "uia_empty_edit" => Some(DetectionSource::UiaEmptyEdit),
+            "wps_com" => Some(DetectionSource::WpsCom),
             _ => None,
         }
     }
@@ -138,6 +141,8 @@ impl CaretDetector {
                 DetectionSource::UiaSelection => self.get_pos_via_uia_selection(),
                 DetectionSource::ImeComp => self.get_pos_via_ime_comp(),
                 DetectionSource::UiaEmptyEdit => self.get_pos_via_uia_empty_edit(),
+                // 自带「前台是 WPS 文字」门控与独立 STA 线程，失败返回 None 不阻塞
+                DetectionSource::WpsCom => crate::wps_caret::caret(),
                 DetectionSource::None => None,
             };
             if let Some(pos) = pos {
