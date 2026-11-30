@@ -33,6 +33,7 @@ windows = { version = "0.58", features = [
     "Win32_System_Diagnostics_Debug",    # WriteProcessMemory
     "Win32_System_Diagnostics_ToolHelp", # Toolhelp 枚举目标模块基址
     "Win32_System_Memory",               # 共享内存 / VirtualAllocEx
+    "Win32_Storage_FileSystem",          # MoveFileExW 原子替换配置
 ] }
 
 log = "0.4"

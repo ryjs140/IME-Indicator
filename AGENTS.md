@@ -6,14 +6,20 @@ Windows 输入法中英状态指示工具：在光标/鼠标旁显示彩色小�
 
 ```powershell
 # 开发调试（在 rust_indicator/ 目录下）。程序无控制台输出（windows 子系统），
-# 日志写 exe 同目录 latest.log（默认 off 不建文件），排查时把 config.toml 的 [log] level 开到 "debug"
+# 日志写数据目录 latest.log（默认 off 不建文件），排查时把 config.toml 的 [log] level 开到 "debug"
 cargo run
 
-# 发布编译（单 exe 约 300KB，release profile 开了 lto）
+# 发布编译（单 exe 约 500KB，release profile 开了 lto）
 cargo build --release
 
-# 测试（仅覆盖 config.rs 的纯逻辑：TOML 解析/模板合并/glob 匹配）
+# 测试（配置层的纯逻辑：TOML 解析/校验/保注释写回/夹紧，以及 ime_switcher 的纯逻辑）
 cargo test
+```
+
+**工具链坑（必看）**：本机 `cargo` 不在 PATH，`link.exe` 也不在——必须先进 VS 环境：
+
+```powershell
+cmd /c '"C:\Program Files\Microsoft Visual Studio\2022\Professional\Common7\Tools\VsDevCmd.bat" -arch=x64 -no_logo && "%USERPROFILE%\.cargo\bin\cargo.exe" test'
 ```
 
 Win32 相关代码（光标检测、IME 读写、overlay）**没有自动化测试**，验证靠手工 + `tools/` 探针：
@@ -66,7 +72,17 @@ UI/动态画面的体验验收由用户本人来做，代理不做。
 
 ## 配置
 
-`config.toml` 在 **exe 同目录**（开发时即 `target/debug/config.toml`），不存在则生成带注释模板。加载逻辑在 `config.rs`：零依赖自写 TOML 解析 + 模板合并（缺失键补默认回写，模板外旧键丢弃）。注意 `rust_indicator/config.toml` 已被 gitignore。
+`config.toml` 默认在 **exe 同目录**（开发时即 `target/debug/config.toml`），不存在则生成带注释模板（33 键）。exe 目录不可写且此前没有配置文件时，回落到 `%APPDATA%\IME-Indicator\`（D9，路径进程内只判定一次，绝不让两套配置并存）。
+
+v0.11 起配置是**单一权威状态**，不要绕开它直接读文件：
+
+- `config_store.rs`：`RwLock<Arc<Config>>` + version 号。`snapshot()` 一次 Arc 克隆后全程无锁；`update(f)` 在锁内只改字段（**禁止**在里面做 IO/COM/窗口操作），磁盘写入防抖 500 ms 由监听线程做；`flush()` 同步落盘（退出前必须调）。
+- `config_watch.rs`：单线程 100 ms 一拍，管「防抖写盘」+「外部改动重载」（mtime+len → 等 300 ms 稳定 → 校验）。
+- `config.rs`：只做「文本 ↔ 结构体」+ 路径。解析器零依赖手写；**缺键只在内存补默认，启动不写盘**（旧版行为是整模板重写，会吃掉注释——已废弃）。写盘走 `patch_text`：只改值不同的键，保留注释/未知键/键序/CRLF，临时文件 + `MoveFileExW` 原子替换。
+- 校验失败（空文件、无 section、值类型错）→ 保留上一份有效配置 + 记 `[config] 重载被拒`，不崩溃。
+- 各线程每拍比较 `config_store::version()`，变了重新 `snapshot()`；**不要新增第二份配置缓存**。
+
+注意 `rust_indicator/config.toml`、`latest.log` 已被 gitignore。
 
 ## 发布（手动流程）
 

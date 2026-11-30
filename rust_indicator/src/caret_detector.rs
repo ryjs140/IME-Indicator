@@ -128,7 +128,9 @@ impl CaretDetector {
     /// 不列入 = 不启用；注入本身另受 [ime_comp] match/exclude 名单门控），
     /// 全败就做 GuiInfo 位置保持（假阴性补偿）
     fn detect(&mut self) -> Option<CaretPos> {
-        for name in crate::config::caret_methods() {
+        // 一次 Arc 克隆拿住整份配置：循环里不再加锁，也不会因中途重载而换名单
+        let cfg = crate::config::get();
+        for name in cfg.caret_methods.iter() {
             let Some(method) = DetectionSource::from_name(name) else { continue };
             let pos = match method {
                 DetectionSource::GuiInfo => self.get_pos_via_gui_info(),

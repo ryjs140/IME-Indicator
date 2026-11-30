@@ -2,6 +2,8 @@
 
 mod caret_detector;
 mod config;
+mod config_store;
+mod config_watch;
 mod cursor_detector;
 mod dpi;
 mod ime_comp;
@@ -28,9 +30,15 @@ use overlay::IndicatorOverlay;
 use tray::TrayManager;
 
 fn main() {
+    // 配置先于日志：日志级别、日志路径都要从配置来
+    config_store::init();
+
     // 日志先于一切初始化：单实例检测的退出原因也要进文件。
     // 同步写（Mutex<File>），不用非阻塞 writer——日志按变化节流，量太小不值一套后台线程
     logger::init();
+
+    // 配置监听：外部改 config.toml 自动重载；GUI 改动防抖落盘
+    config_watch::spawn();
 
     // 单实例：双开会有两个托盘图标/指示球；ime_comp 的命名共享段与注入缓存
     // 都是进程内的，双开会让目标进程驻留两个 worker 互踩同一段。
@@ -129,6 +137,8 @@ fn main() {
             
             // 退出后清理
             running.store(false, Ordering::SeqCst);
+            // 内存里可能还有未落盘的配置改动（防抖窗口内退出），强制写一次
+            config_store::flush();
             tray.destroy();
         } else {
             // 不创建托盘，主线程进入等待循环
@@ -189,7 +199,10 @@ fn run_mouse_follower(shared: Arc<SharedState>) {
 fn run_detector_loop(shared: Arc<SharedState>) {
     // 初始化检测器
     let mut caret_detector = CaretDetector::new();
-    let cursor_detector = CursorDetector::new(config::mouse_target_cursors());
+    let cursor_detector = {
+        let cfg = config::get();
+        CursorDetector::new(&cfg.mouse_target_cursors)
+    };
 
     // caret 悬浮窗归检测线程所有
     let caret_overlay = if config::caret_enable() {
