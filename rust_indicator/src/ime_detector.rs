@@ -7,6 +7,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SendMessageTimeoutW, GUITHREADINFO, SMTO_ABORTIFHUNG,
 };
 
+use crate::state::InputState;
+
 /// IME 控制消息
 const WM_IME_CONTROL: u32 = 0x283;
 const IMC_GETOPENSTATUS: usize = 0x5;
@@ -66,25 +68,34 @@ fn send_message_timeout(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> O
     }
 }
 
-/// 检测是否为中文输入模式
-pub fn is_chinese_mode() -> bool {
+/// 检测当前输入状态：中文 / 英文 / 未知
+///
+/// **未知绝不等于英文**：拿不到焦点窗口、没有 IME 默认窗口、`WM_IME_CONTROL`
+/// 超时或失败，全部返回 `Unknown`，由上层按「不显示」处理。
+/// 只有「IME 明确处于关闭态」（open=0）和「打开但非 NATIVE」才算英文。
+pub fn ime_state() -> InputState {
     let hwnd = get_focused_window();
+    if hwnd.0.is_null() {
+        return InputState::Unknown;
+    }
     let ime_hwnd = get_ime_window(hwnd);
-    
     if ime_hwnd.0.is_null() {
-        return false;
+        return InputState::Unknown;
     }
 
-    // 获取 IME 开启状态
-    let open_status = send_message_timeout(ime_hwnd, WM_IME_CONTROL, IMC_GETOPENSTATUS, 0);
-    if open_status.unwrap_or(0) == 0 {
-        return false;
+    // 获取 IME 开启状态；超时/失败是「读不到」，不是英文
+    let Some(open_status) = send_message_timeout(ime_hwnd, WM_IME_CONTROL, IMC_GETOPENSTATUS, 0)
+    else {
+        return InputState::Unknown;
+    };
+    if open_status == 0 {
+        return InputState::English;
     }
 
     // 获取转换模式并检测是否包含 NATIVE 标志 (中文)
-    if let Some(conversion_mode) = send_message_timeout(ime_hwnd, WM_IME_CONTROL, IMC_GETCONVERSIONMODE, 0) {
-        return (conversion_mode as u32 & IME_CMODE_NATIVE) != 0;
+    match send_message_timeout(ime_hwnd, WM_IME_CONTROL, IMC_GETCONVERSIONMODE, 0) {
+        Some(mode) if (mode as u32 & IME_CMODE_NATIVE) != 0 => InputState::Chinese,
+        Some(_) => InputState::English,
+        None => InputState::Unknown,
     }
-
-    false
 }

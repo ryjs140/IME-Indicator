@@ -9,11 +9,13 @@ mod dpi;
 mod ime_comp;
 mod ime_detector;
 mod ime_switcher;
+mod keyboard;
 mod logger;
 mod overlay;
+mod state;
 mod tray;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -25,9 +27,33 @@ use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, LoadIconW, IDI_APPLI
 
 use caret_detector::{CaretDetector, CaretPos, DetectionSource};
 use cursor_detector::CursorDetector;
-use ime_detector::is_chinese_mode;
-use overlay::IndicatorOverlay;
+use ime_detector::ime_state;
+use overlay::{IndicatorOverlay, Style};
+use state::{IndicatorState, InputState};
 use tray::TrayManager;
+
+/// 从配置快照构造某一路指示器的样式
+fn style_of(cfg: &config::Config, caret: bool) -> Style {
+    if caret {
+        Style {
+            size: cfg.caret_size,
+            color_cn: cfg.caret_color_cn,
+            color_en: cfg.caret_color_en,
+            color_caps: cfg.caret_color_caps,
+            offset_x: cfg.caret_offset_x,
+            offset_y: cfg.caret_offset_y,
+        }
+    } else {
+        Style {
+            size: cfg.mouse_size,
+            color_cn: cfg.mouse_color_cn,
+            color_en: cfg.mouse_color_en,
+            color_caps: cfg.mouse_color_caps,
+            offset_x: cfg.mouse_offset_x,
+            offset_y: cfg.mouse_offset_y,
+        }
+    }
+}
 
 fn main() {
     // 配置先于日志：日志级别、日志路径都要从配置来
@@ -78,12 +104,16 @@ fn main() {
     let running = Arc::new(AtomicBool::new(true));
     let shared = Arc::new(SharedState {
         running: running.clone(),
-        chinese: AtomicBool::new(false),
+        // InputState::to_u8：0 未知 / 1 中文 / 2 英文 / 3 Caps
+        ime: AtomicU8::new(0),
+        input: AtomicU8::new(0),
         mouse_active: AtomicBool::new(false),
+        mouse_indicator: AtomicU8::new(0),
     });
 
-    // 鼠标跟随线程：轻量循环（GetCursorPos + 重绘），与阻塞型检测隔离
-    if config::mouse_enable() {
+    // 鼠标跟随线程：轻量循环（GetCursorPos + 重绘），与阻塞型检测隔离。
+    // 常驻：鼠标模式可以运行时打开（M2 要求），不能因为启动时 enable=false 就不建线程
+    {
         let s = shared.clone();
         thread::spawn(move || run_mouse_follower(s));
     }
@@ -155,26 +185,32 @@ fn main() {
 /// 跟随线程与检测线程之间共享的状态
 struct SharedState {
     running: Arc<AtomicBool>,
-    /// 当前中文态（颜色用）
-    chinese: AtomicBool,
+    /// 原始 IME 读值（InputState::to_u8，不含 Caps），供追帧时复用，避免重复跨进程查询
+    ime: AtomicU8,
+    /// 当前输入状态（InputState::to_u8），供日志与鼠标线程取色
+    input: AtomicU8,
     /// 鼠标指示器是否应显示
     mouse_active: AtomicBool,
+    /// 鼠标指示器要画的颜色态（IndicatorState::to_u8，0 = 隐藏）
+    mouse_indicator: AtomicU8,
 }
 
 fn run_mouse_follower(shared: Arc<SharedState>) {
     // 鼠标 overlay 归跟随线程所有：跟随是轻活（GetCursorPos + 重绘，微秒级），
     // 不与检测线程（跨进程 COM，可能被目标程序拖住几百毫秒）绑在一个线程里，
     // 否则点击等焦点切换瞬间 COM 阻塞会把跟随一起冻住
-    let overlay = IndicatorOverlay::new(
-        "Mouse",
-        config::mouse_size(),
-        config::mouse_color_cn(),
-        config::mouse_color_en(),
-        config::mouse_offset_x(),
-        config::mouse_offset_y(),
-    );
+    let style = style_of(&config::get(), false);
+    let overlay = IndicatorOverlay::new("Mouse", style);
     let mut shown = false;
+    let mut last_version = 0u64;
     while shared.running.load(Ordering::SeqCst) {
+        // 配置换代：样式热更新（不重建窗口）
+        let version = config_store::version();
+        if version != last_version {
+            last_version = version;
+            overlay.set_style(style_of(&config::get(), false));
+        }
+
         let active = shared.mouse_active.load(Ordering::SeqCst);
         if active != shown {
             shown = active;
@@ -185,14 +221,19 @@ fn run_mouse_follower(shared: Arc<SharedState>) {
             }
         }
         if active {
+            let ind = IndicatorState::from_u8(shared.mouse_indicator.load(Ordering::SeqCst));
             let mut pt = POINT::default();
             unsafe {
                 if GetCursorPos(&mut pt).is_ok() {
-                    overlay.update(pt.x, pt.y, shared.chinese.load(Ordering::SeqCst), 0);
+                    if let Some(ind) = ind {
+                        overlay.update(ind, pt.x, pt.y, 0);
+                    }
                 }
             }
         }
-        std::thread::sleep(Duration::from_millis(config::mouse_track_poll_interval_ms()));
+        std::thread::sleep(Duration::from_millis(
+            config::mouse_track_poll_interval_ms(),
+        ));
     }
 }
 
@@ -204,22 +245,9 @@ fn run_detector_loop(shared: Arc<SharedState>) {
         CursorDetector::new(&cfg.mouse_target_cursors)
     };
 
-    // caret 悬浮窗归检测线程所有
-    let caret_overlay = if config::caret_enable() {
-        Some(IndicatorOverlay::new(
-            "Caret",
-            config::caret_size(),
-            config::caret_color_cn(),
-            config::caret_color_en(),
-            config::caret_offset_x(),
-            config::caret_offset_y(),
-        ))
-    } else {
-        None
-    };
-
-    let state_interval = Duration::from_millis(config::state_poll_interval_ms());
-    let caret_track_interval = Duration::from_millis(config::caret_track_interval_ms());
+    // caret 悬浮窗归检测线程所有（配置里 enable=false 时也建，便于运行时打开）
+    let caret_style = style_of(&config::get(), true);
+    let caret_overlay = IndicatorOverlay::new("Caret", caret_style);
 
     let mut last_state_check_time = Instant::now();
     let mut last_caret_track_time = Instant::now();
@@ -227,30 +255,36 @@ fn run_detector_loop(shared: Arc<SharedState>) {
     let mut last_auto_hwnd: Option<usize> = None;
     // A 段刚检测完的光标位置，B 段直接复用，避免同一拍重跑检测管线
     let mut fresh_caret_pos: Option<CaretPos> = None;
-    // 调试日志：六元组（含前台程序名）有变化才打，不刷屏——切程序必打一条
+    // 调试日志：有变化才打，不刷屏——切程序必打一条
     let mut last_log = (
         DetectionSource::None,
         None::<(i32, i32)>,
         false,
         false,
-        false,
+        InputState::Unknown,
         String::new(),
     );
 
     // 主线程负责消息循环，子线程负责检测
     while shared.running.load(Ordering::SeqCst) {
         let now = Instant::now();
+        // 每拍取一次权威快照：所有判断用同一份配置，避免半新半旧
+        let cfg = config::get();
+        caret_overlay.set_style(style_of(&cfg, true));
 
-        // A. 状态检测 (100ms)
-        if now.duration_since(last_state_check_time) >= state_interval {
-            let chinese_mode = is_chinese_mode();
-            shared.chinese.store(chinese_mode, Ordering::SeqCst);
+        // A. 状态检测
+        if now.duration_since(last_state_check_time) >= Duration::from_millis(cfg.poll_state_interval_ms) {
+            // 三态合成：Caps 优先；读不到 IME 一律 Unknown（绝不当作英文）
+            let ime = ime_state();
+            shared.ime.store(ime.to_u8(), Ordering::SeqCst);
+            let input = state::compose(ime, keyboard::caps_lock_on());
+            shared.input.store(input.to_u8(), Ordering::SeqCst);
 
             let auto = ime_switcher::auto_enabled();
             // app 过滤 + ENG 纯键盘布局（无 IME 可切）都不动作，只静默复位。
             // 不能用 ime_open() 挡：微信等输入法英文态 open=0，会把自己切出的英文态挡死
             let app_ok = auto && ime_switcher::app_allows() && !ime_switcher::foreground_lang_en();
-            let caret_pos = if config::caret_enable() || auto {
+            let caret_pos = if cfg.caret_enable || auto {
                 caret_detector.get_caret_pos()
             } else {
                 None
@@ -263,24 +297,9 @@ fn run_detector_loop(shared: Arc<SharedState>) {
                 && caret_detector.last_source.is_uia_inferred()
                 && caret_detector.focus_is_readonly_document();
 
-            let in_text = app_ok && caret_pos.is_some() && !readonly_doc;
-            let exe = ime_switcher::foreground_exe().unwrap_or_default();
-            let log_key = (
-                caret_detector.last_source,
-                caret_pos.map(|p| (p.0, p.1)),
-                readonly_doc,
-                in_text,
-                chinese_mode,
-                exe.clone(),
-            );
-            if log_key != last_log {
-                last_log = log_key;
-                debug!(
-                    "[caret] 程序={exe} 来源={:?} 位置={:?} 只读={readonly_doc} 显示={in_text} 中文={chinese_mode} app_ok={app_ok}",
-                    caret_detector.last_source,
-                    caret_pos.map(|p| (p.0, p.1)),
-                );
-            }
+            // 有效显示上下文：有插入符位置，且焦点不在只读正文里
+            let context_ok = caret_pos.is_some() && !readonly_doc;
+            let in_text = app_ok && context_ok;
 
             // 自动切换：进入输入框按 enter_chinese 配置切换，离开切英文。
             // 追踪「是否在输入框 + 当前焦点窗口句柄」，只在进入、离开或跨窗口直接切入另一输入框时动作一次：
@@ -291,50 +310,113 @@ fn run_detector_loop(shared: Arc<SharedState>) {
                 &mut last_auto_hwnd,
                 cur_hwnd,
                 app_ok,
-                config::autoswitch_enter_cn(),
+                cfg.autoswitch_enter == "cn",
             ) {
                 ime_switcher::apply(target);
-                shared.chinese.store(target, Ordering::SeqCst);
+                shared.input.store(
+                    if target {
+                        InputState::Chinese
+                    } else {
+                        InputState::English
+                    }
+                    .to_u8(),
+                    Ordering::SeqCst,
+                );
             }
 
-            // Caret 状态判断
-            if config::caret_enable() {
-                if let Some(ref overlay) = caret_overlay {
-                    // 可见性线（黑名单制）：位置有、且焦点不在只读正文中才显示
-                    let should_caret = caret_pos.is_some()
-                        && !readonly_doc
-                        && (chinese_mode || config::caret_show_en());
-                    if should_caret != caret_active {
-                        caret_active = should_caret;
-                        if caret_active {
-                            overlay.show();
-                        } else {
-                            overlay.hide();
-                        }
-                    }
+            // Caret 显隐：无有效上下文 / 无插入符 → 一律隐藏（不猜位置）
+            let caret_ind = if cfg.caret_enable && context_ok {
+                state::visible(input, cfg.caret_show_cn, cfg.caret_show_en, cfg.caret_show_caps)
+            } else {
+                None
+            };
+            let should_caret = caret_ind.is_some();
+            if should_caret != caret_active {
+                caret_active = should_caret;
+                if caret_active {
+                    caret_overlay.show();
+                } else {
+                    caret_overlay.hide();
+                }
+            }
+            if let Some(ind) = caret_ind {
+                if let Some((x, y, h)) = caret_pos {
+                    caret_overlay.update(ind, x, y, h);
                 }
             }
 
-            // Mouse 状态判断（显示与否由跟随线程按共享状态自行执行）
-            if config::mouse_enable() {
-                let target_cursor = cursor_detector.should_show_indicator();
-                let should_mouse = target_cursor
-                    && (shared.chinese.load(Ordering::SeqCst) || config::mouse_show_en());
-                shared.mouse_active.store(should_mouse, Ordering::SeqCst);
+            // 决策日志（内容变化才打）：可编辑 vs 实际渲染分开记，避免把「有上下文」误读成「已显示」
+            let exe = ime_switcher::foreground_exe().unwrap_or_default();
+            let log_key = (
+                caret_detector.last_source,
+                caret_pos.map(|p| (p.0, p.1)),
+                readonly_doc,
+                caret_active,
+                input,
+                exe.clone(),
+            );
+            if log_key != last_log {
+                last_log = log_key;
+                debug!(
+                    "[caret] 程序={exe} 来源={:?} 位置={:?} 只读={readonly_doc} 可编辑={in_text} 渲染={caret_active} 状态={} app_ok={app_ok}",
+                    caret_detector.last_source,
+                    caret_pos.map(|p| (p.0, p.1)),
+                    input.name(),
+                );
             }
+
+            // Mouse 状态判断（显示与否由跟随线程按共享状态自行执行）
+            let mouse_ind = if cfg.mouse_enable {
+                let target_cursor = cursor_detector.should_show_indicator();
+                if target_cursor {
+                    state::visible(
+                        input,
+                        cfg.mouse_show_cn,
+                        cfg.mouse_show_en,
+                        cfg.mouse_show_caps,
+                    )
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            shared
+                .mouse_active
+                .store(mouse_ind.is_some(), Ordering::SeqCst);
+            shared
+                .mouse_indicator
+                .store(mouse_ind.map_or(0, |s| s.to_u8()), Ordering::SeqCst);
 
             last_state_check_time = now;
             fresh_caret_pos = caret_pos;
         }
 
         // B. 追踪文本光标（独立周期，优先复用 A 段同拍结果）
-        if now.duration_since(last_caret_track_time) >= caret_track_interval {
+        if now.duration_since(last_caret_track_time)
+            >= Duration::from_millis(cfg.poll_caret_track_interval_ms)
+        {
             last_caret_track_time = now;
-            if config::caret_enable() && caret_active {
-                if let Some(ref overlay) = caret_overlay {
-                    let pos = fresh_caret_pos.take().or_else(|| caret_detector.get_caret_pos());
-                    if let Some((x, y, h)) = pos {
-                        overlay.update(x, y, shared.chinese.load(Ordering::SeqCst), h);
+            if cfg.caret_enable && caret_active {
+                let pos = fresh_caret_pos.take().or_else(|| caret_detector.get_caret_pos());
+                if let Some((x, y, h)) = pos {
+                    // 追帧时只重读 Caps（微秒级），IME 用 A 段结果，避免重复跨进程查询
+                    let input = state::compose(
+                        InputState::from_u8(shared.ime.load(Ordering::SeqCst)),
+                        keyboard::caps_lock_on(),
+                    );
+                    shared.input.store(input.to_u8(), Ordering::SeqCst);
+                    if let Some(ind) = state::visible(
+                        input,
+                        cfg.caret_show_cn,
+                        cfg.caret_show_en,
+                        cfg.caret_show_caps,
+                    ) {
+                        caret_overlay.update(ind, x, y, h);
+                    } else {
+                        // 状态在两拍之间变成「该隐藏」（如刚按了 Caps 且 show_caps=false）
+                        caret_overlay.hide();
+                        caret_active = false;
                     }
                 }
             }

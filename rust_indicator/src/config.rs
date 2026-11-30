@@ -713,65 +713,15 @@ pub fn get() -> Arc<Config> {
     crate::config_store::snapshot()
 }
 
-pub fn state_poll_interval_ms() -> u64 {
-    get().poll_state_interval_ms
-}
+/// 鼠标跟随线程的轮询间隔（每拍都要读，独立保留）
 pub fn mouse_track_poll_interval_ms() -> u64 {
     get().poll_mouse_track_interval_ms
-}
-pub fn caret_track_interval_ms() -> u64 {
-    get().poll_caret_track_interval_ms
 }
 pub fn tray_enable() -> bool {
     get().tray_enable
 }
-pub fn caret_enable() -> bool {
-    get().caret_enable
-}
-pub fn caret_color_cn() -> u32 {
-    get().caret_color_cn
-}
-pub fn caret_color_en() -> u32 {
-    get().caret_color_en
-}
-pub fn caret_size() -> i32 {
-    get().caret_size
-}
-pub fn caret_offset_x() -> i32 {
-    get().caret_offset_x
-}
-pub fn caret_offset_y() -> i32 {
-    get().caret_offset_y
-}
-pub fn caret_show_en() -> bool {
-    get().caret_show_en
-}
-pub fn mouse_enable() -> bool {
-    get().mouse_enable
-}
-pub fn mouse_color_cn() -> u32 {
-    get().mouse_color_cn
-}
-pub fn mouse_color_en() -> u32 {
-    get().mouse_color_en
-}
-pub fn mouse_size() -> i32 {
-    get().mouse_size
-}
-pub fn mouse_offset_x() -> i32 {
-    get().mouse_offset_x
-}
-pub fn mouse_offset_y() -> i32 {
-    get().mouse_offset_y
-}
-pub fn mouse_show_en() -> bool {
-    get().mouse_show_en
-}
 pub fn autoswitch_enable() -> bool {
     get().autoswitch_enable
-}
-pub fn autoswitch_enter_cn() -> bool {
-    get().autoswitch_enter == "cn"
 }
 pub fn log_level() -> String {
     get().log_level.clone()

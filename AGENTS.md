@@ -12,7 +12,7 @@ cargo run
 # 发布编译（单 exe 约 500KB，release profile 开了 lto）
 cargo build --release
 
-# 测试（配置层的纯逻辑：TOML 解析/校验/保注释写回/夹紧，以及 ime_switcher 的纯逻辑）
+# 测试（纯逻辑：配置层 TOML 解析/校验/保注释写回，state 三态查表，overlay 圆点光栅化）
 cargo test
 ```
 
@@ -26,6 +26,9 @@ Win32 相关代码（光标检测、IME 读写、overlay）**没有自动化测�
 
 - `tools/caret_probe_gui.py`：四路光标实时 GUI 探针，与 `caret_detector.rs` 四种方法一一对应，改检测逻辑必用。用法 `uv run --with uiautomation python -u tools/caret_probe_gui.py`
 - `tools/ime_switch_test.py`：tkinter 两按钮，复刻 `ime_switcher.rs` 的 press 逻辑，测第三方输入法（如豆包）用
+- `tools/probe_dot_pixel.ps1`：全屏物理像素抓图后按颜色找圆点，返回包围盒/质心（先在本进程升 PMv2，否则坐标被 DPI 虚拟化）
+- `tools/probe_dot_align.ps1`：把 `latest.log` 里的插入符 X 与 `Indicator_Caret` 窗口中心 X 比对，查水平居中
+- `tools/probe_mouse_dot.ps1`：定位光标 → 读 `Indicator_Mouse` 矩形/中心像素 → 切 Caps 再看 → 移开看隐藏
 - 各探针的实测结论已沉淀进 src 行内注释和 git commit message，改动前先看对应注释
 
 UI/动态画面的体验验收由用户本人来做，代理不做。
@@ -35,9 +38,18 @@ UI/动态画面的体验验收由用户本人来做，代理不做。
 ### 线程模型（main.rs）
 
 - **主线程**：托盘消息循环（`tray.rs`，Shell_NotifyIconW）
-- **检测线程**（`run_detector_loop`，每 100ms）：读 IME 状态 → 自动切换判定 → 四路光标探测 → 更新光标球；其中每 50ms 复用新鲜光标坐标刷一次 overlay
-- **跟随线程**（`run_mouse_follower`，每 10ms）：`GetCursorPos` 显隐鼠标球
-- 线程间只通过 `SharedState` 三个 AtomicBool 通信，两个 overlay 各归各线程所有——**不能合并成一个线程**：跨进程 COM（UIA 探测）会阻塞几百毫秒，合线程会冻住鼠标跟随
+- **检测线程**（`run_detector_loop`，每 100ms 一拍，分两段）：A 段算状态（IME + Caps → 三态 → 显隐/换色）并做光标探测；B 段每 50ms 追帧，**只重读 Caps、IME 复用 A 段结果**（`SharedState.ime`），避免每 50ms 跨进程查一次 IME
+- **跟随线程**（`run_mouse_follower`，每 10ms）：常驻（鼠标模式可运行时打开），按 `SharedState.mouse_indicator` 取色、每拍比 `config_store::version()` 热更新样式
+- 线程间只通过 `SharedState`（`running`/`ime`/`input`/`mouse_active`/`mouse_indicator`，全原子）通信，两个 overlay 各归各线程所有——**不能合并成一个线程**：跨进程 COM（UIA 探测）会阻塞几百毫秒，合线程会冻住鼠标跟随
+
+### 状态模型（state.rs + keyboard.rs + overlay.rs）
+
+- `InputState`（未知/中文/英文/Caps 原始读值）与 `IndicatorState`（真正渲染的三态）分开；`compose(ime, caps)`：**Caps 优先**，关 Caps 自然回真实中英，绝不机械切英文
+- `visible(state, show_cn, show_en, show_caps) -> Option<IndicatorState>`：**未知恒 None**；`show_caps=false` 时 Caps 态恒 None（**不回落中英色**，D3）
+- `ime_state()` 的失败分支一律 `Unknown`（拿不到焦点窗口/IME 窗口/`WM_IME_CONTROL` 超时），**不得把读不到当成英文**
+- Caps 只用 `GetKeyState(VK_CAPITAL)`：后台无焦点进程可用（实测 0→1→0 正确翻转）；`GetAsyncKeyState` 低字节是"自上次调用以来是否按过"，不能当开关
+- overlay 圆点由 `render_dot_rgba()` 解析式光栅化（8×8 超采样、预乘 ARGB、直径强制偶数 → 圆心压在整像素、四向严格对称）。**不要改回 GDI+**：`FillEllipse` 在 HDC+DIB 上有系统性亚像素偏置（16px 圆对称度只有 169/256，换任何偏移都修不好）
+- 窗口：`WS_EX_LAYERED` + `UpdateLayeredWindow(ULW_ALPHA)`，DIB 用负 `biHeight`（top-down）；`show()/hide()` 走 `SW_SHOW/SW_HIDE` 真显隐，`show()` 会清帧缓存强制重画；**`UpdateLayeredWindow` 失败不写缓存**，下一拍重试（否则静止插入符会长期停在透明窗口）
 
 ### 光标检测管线（caret_detector.rs）
 
@@ -63,7 +75,7 @@ UI/动态画面的体验验收由用户本人来做，代理不做。
 
 ### IME 读写
 
-- 读（`ime_detector.rs`）：`ImmGetDefaultIMEWnd` + `WM_IME_CONTROL` 问 `IMC_GETOPENSTATUS`/`IMC_GETCONVERSIONMODE`，NATIVE 位 = 中文
+- 读（`ime_detector.rs`）：`ImmGetDefaultIMEWnd` + `WM_IME_CONTROL` 问 `IMC_GETOPENSTATUS`/`IMC_GETCONVERSIONMODE`，NATIVE 位 = 中文；`ime_state()` 返回三态，读不到 = 未知
 - 写（`ime_switcher.rs`）：切中文必须 open=1 和 conv=NATIVE **一起压**（新版微软拼音忽略单发）；切英文只压 open=0（微信英文态 conv 是 CUAS 假镜像）。ENG 纯英文键盘布局用 `GetKeyboardLayout` 主语言判定（`ImmIsIME` 实测不可用）
 
 ### 多屏 DPI（dpi.rs）
