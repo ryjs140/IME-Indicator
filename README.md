@@ -20,7 +20,7 @@
 
 - **[rust_indicator/](./rust_indicator/) (推荐)**: 
   - 使用 Rust + Win32 API 开发。
-  - **单文件运行**：编译后为单个独立 `.exe` 文件（约 300KB，包含内嵌图标）。
+  - **单文件运行**：编译后为单个独立 `.exe` 文件（约 1MB，包含内嵌图标）。
   - **系统托盘**：支持后台运行和右键菜单。
 
 - **[python_indicator/](./python_indicator/) (参考)**: 
@@ -31,7 +31,7 @@
 
 ## 直接运行
 
-到 releases 界面下载 [已编译好的 exe](https://github.com/HaujetZhao/IME-Indicator/releases/latest/download/IME-Indicator.exe) 文件，双击运行即可。
+到 releases 界面下载 [已编译好的 exe](https://github.com/ryjs140/IME-Indicator/releases/latest/download/IME-Indicator.exe) 文件，双击运行即可。首次运行会在 exe 同目录生成 `config.toml`；托盘右键可打开设置、开机自启。
 
 ## 自行编译 (Rust 版)
 

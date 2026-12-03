@@ -10,7 +10,8 @@ use crate::config;
 static LOGGER: OnceLock<&'static FileLogger> = OnceLock::new();
 
 /// 初始化日志（级别取 [log] level，默认 off）：off 时不建文件直接返回；
-/// 否则在数据目录写单文件 latest.log，追加写，启动时超过 1MB 删掉重写。
+/// 否则在数据目录写单文件 latest.log，追加写；启动时超过 1MB 轮转为 latest.prev.log
+/// （保留上一次会话现场，供重启后排查，不能直接删）。
 /// 运行中可被 `apply_level` 改级别，不需要重启。
 pub fn init() {
     apply_level(&config::log_level());
@@ -39,7 +40,9 @@ pub fn apply_level(level_str: &str) {
 fn open_logger() -> Option<&'static FileLogger> {
     let path = config::log_path();
     if fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 1 << 20 {
-        let _ = fs::remove_file(&path);
+        let prev = path.with_file_name("latest.prev.log");
+        let _ = fs::remove_file(&prev);
+        let _ = fs::rename(&path, &prev);
     }
     let file = OpenOptions::new()
         .create(true)
@@ -64,13 +67,20 @@ impl Log for FileLogger {
         if !self.enabled(record.metadata()) {
             return;
         }
-        // 本地时间只到秒（日志不要日期和毫秒），走 Win32 不引新依赖
+        // 本地时间（含日期）：跨天/重启后仍能判断日志属于哪次会话
         let st = unsafe { GetLocalTime() };
         if let Ok(mut f) = self.file.lock() {
             let _ = writeln!(
                 f,
-                "{:02}:{:02}:{:02} {:<5} {}",
-                st.wHour, st.wMinute, st.wSecond, record.level(), record.args()
+                "{:04}-{:02}-{:02} {:02}:{:02}:{:02} {:<5} {}",
+                st.wYear,
+                st.wMonth,
+                st.wDay,
+                st.wHour,
+                st.wMinute,
+                st.wSecond,
+                record.level(),
+                record.args()
             );
         }
     }

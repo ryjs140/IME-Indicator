@@ -1,65 +1,45 @@
-//! 设置界面（原生 Win32 标准控件；零新增依赖，不用 eframe/egui——选型见 docs/audit/05）
+//! 设置界面（Rust + Win32 原地 Fluent 化，单窗口、无导航）
 //!
-//! 设计约束（D2）：
-//! - 只用系统标准控件（BUTTON / EDIT / STATIC / COMBOBOX）+ 一个自绘的色块字形，
-//!   不引入第三方 UI 框架，不模仿旧工具那种小方块风；
-//! - 尺寸全部按 96 DPI 逻辑像素写，创建时按光标所在屏的缩放换算成物理像素；
-//! - 数据唯一来源是 `config_store`：打开时读快照填充，点「应用」写回 `update()` 并
-//!   `flush()` 落盘，运行中的各线程下一拍自然生效（无需重启）；
-//! - 本窗只做"编辑已有配置"，不做配置文件格式校验器的重复实现；颜色/数字的合法性
-//!   在应用前就地检查，非法项弹提示且**不写盘**。
+//! 设计约束：
+//! - 保留原生标题栏与现有应用图标；DWM 圆角 + 深色标题栏，客户区纯色背景（Mica 与 GDI 不兼容，见 theme::apply_chrome）；
+//! - 卡片式布局，GroupBox 全部移除；自绘控件在 `ui::widgets`，主题在 `ui::theme`；
+//! - 数据唯一来源仍是 `config_store`：打开时读快照填充，点「应用」写回并 flush；
+//! - 关闭不保存（dirty 只影响应用按钮可用性）；颜色走 `ui::color_picker`；
+//! - 尺寸按 96 DPI 逻辑像素书写，`Theme::sc()` 按真实 DPI 换算。
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateFontW, DeleteObject, GetStockObject, InvalidateRect, SetBkColor, SetTextColor,
-    UpdateWindow, CLEARTYPE_QUALITY, DEFAULT_CHARSET, FW_NORMAL, HFONT, WHITE_BRUSH,
+    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, GetStockObject, HBRUSH, HGDIOBJ,
+    InvalidateRect, RedrawWindow, SetBkColor, SetBkMode, SetTextColor, UpdateWindow, HDC,
+    NULL_BRUSH, PAINTSTRUCT, TRANSPARENT, RDW_ALLCHILDREN, RDW_INVALIDATE, RDW_UPDATENOW,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
+use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
-    GetMessageW, GetSystemMetrics, GetWindowTextW, IsWindow, MessageBoxW,
-    PostQuitMessage, RegisterClassW, SendMessageW, SetWindowTextW, ShowWindow, SystemParametersInfoW,
-    TranslateMessage, MB_ICONWARNING, MB_OK, MSG, SM_CXSCREEN, SM_CYSCREEN,
-    SPI_GETWORKAREA, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY, WM_SETFONT, WNDCLASSW, WS_CAPTION,
-    WS_CHILD, WS_OVERLAPPED, WS_SYSMENU, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
+    GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, IsWindow, LoadIconW,
+    MessageBoxW, PostQuitMessage, RegisterClassW, SendMessageW, SetWindowLongPtrW, SetWindowPos,
+    SetWindowTextW, ShowWindow, SystemParametersInfoW, TranslateMessage, CB_ADDSTRING, SetTimer,
+    KillTimer,
+    CB_GETCURSEL, CB_SETCURSEL, GWLP_USERDATA, HMENU, MB_ICONWARNING, MB_OK, MSG, SM_CXSCREEN,
+    SM_CYSCREEN, SPI_GETWORKAREA, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_CLOSE, WM_COMMAND, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY,
+    WM_DPICHANGED, WM_PAINT, WM_SETFONT, WM_SETICON, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_OVERLAPPED,
+    WS_SYSMENU, ICON_BIG, ICON_SMALL,
 };
-use windows::Win32::UI::WindowsAndMessaging::{HMENU, HICON};
 
-use crate::config::color_to_hex;
+use crate::ui::color_picker::{self, WM_COLOR_PICKED};
+use crate::ui::theme::{self, Theme};
+use crate::ui::widgets::{self, PreviewData};
 use crate::config_store;
 
-// ---------------------------------------------------------------------------
-// 控件样式/消息常量
-//
-// 直接写数值而不是从 windows crate 里翻模块：这些是 winuser.h 里的稳定 ABI，
-// 写死反而少一层 feature/module 变动；注释里给了名字，改的时候对得上。
-// ---------------------------------------------------------------------------
-const BS_PUSHBUTTON: u32 = 0x0000;
-const BS_AUTOCHECKBOX: u32 = 0x0003;
-const BS_GROUPBOX: u32 = 0x0007;
-const ES_AUTOHSCROLL: u32 = 0x0080;
-const ES_NUMBER: u32 = 0x2000;
-const CBS_DROPDOWNLIST: u32 = 0x0003;
-const SS_LEFT: u32 = 0x0000;
-const WM_CTLCOLORBTN: u32 = 0x0135;
-const SS_CENTERIMAGE: u32 = 0x0200;
-const WS_BORDER: u32 = 0x0080_0000; // 输入框描边，否则白底 EDIT 看起来就是一段普通文字
-const BM_SETCHECK: u32 = 0x00F1;
-const BM_GETCHECK: u32 = 0x00F0;
-const BST_CHECKED: usize = 1;
-const CB_ADDSTRING: u32 = 0x0143;
-const CB_SETCURSEL: u32 = 0x014E;
-const CB_GETCURSEL: u32 = 0x0147;
-
-// 控件 ID
+// 控件 ID（沿用改造前的编号）
 const ID_CARET_ENABLE: i32 = 100;
 const ID_CARET_CN: i32 = 101;
-const ID_CARET_EN: i32 = 102;
-const ID_CARET_CAPS: i32 = 103;
 const ID_CARET_COLOR_CN: i32 = 104;
 const ID_CARET_COLOR_EN: i32 = 105;
 const ID_CARET_COLOR_CAPS: i32 = 106;
@@ -69,14 +49,13 @@ const ID_CARET_OFF_Y: i32 = 109;
 
 const ID_MOUSE_ENABLE: i32 = 200;
 const ID_MOUSE_CN: i32 = 201;
-const ID_MOUSE_EN: i32 = 202;
-const ID_MOUSE_CAPS: i32 = 203;
 const ID_MOUSE_COLOR_CN: i32 = 204;
 const ID_MOUSE_COLOR_EN: i32 = 205;
 const ID_MOUSE_COLOR_CAPS: i32 = 206;
 const ID_MOUSE_SIZE: i32 = 207;
 const ID_MOUSE_OFF_X: i32 = 208;
 const ID_MOUSE_OFF_Y: i32 = 209;
+const ID_MOUSE_EXPAND: i32 = 210;
 
 const ID_AUTOSWITCH: i32 = 300;
 const ID_AUTOSTART: i32 = 301;
@@ -85,160 +64,114 @@ const ID_APPLY: i32 = 303;
 const ID_CLOSE: i32 = 304;
 const ID_STATUS: i32 = 305;
 
-/// 颜色预览色块（STATIC 里放一个 ●，用 WM_CTLCOLORSTATIC 染色）
-const SW_CARET_CN: i32 = 400;
-const SW_CARET_EN: i32 = 401;
-const SW_CARET_CAPS: i32 = 402;
-const SW_MOUSE_CN: i32 = 403;
-const SW_MOUSE_EN: i32 = 404;
-const SW_MOUSE_CAPS: i32 = 405;
-
 const LOG_LEVELS: [&str; 6] = ["off", "error", "warn", "info", "debug", "trace"];
+
+// 布局（逻辑像素，96 DPI）
+const WIN_W: i32 = 520;
+const MARGIN: i32 = 20;
+const CARD_W: i32 = WIN_W - MARGIN * 2;
+const CARD_PAD: i32 = 16;
+const CARD_H: i32 = 260;
+const CARD_GAP: i32 = 12;
+const MOUSE_COLLAPSED_H: i32 = 52;
+const GENERAL_H: i32 = 160;
+const ROW_H: i32 = 34;
+/// 主题轮询定时器（兜底 WM_SETTINGCHANGE）
+const THEME_TIMER_ID: usize = 1;
 
 static OPEN: AtomicBool = AtomicBool::new(false);
 
 struct Ui {
-    font: HFONT,
-    scale: i32,
-    /// 6 个色块的当前颜色（ARGB），应用后刷新
-    swatches: [u32; 6],
-    /// 各输入控件句柄（避免每帧 GetDlgItem）
-    h: Vec<HWND>,
+    dirty: bool,
+    loading: bool,
+    mouse_expanded: bool,
+    caret_enable: HWND,
+    mouse_enable: HWND,
+    caret_show: [HWND; 3],
+    mouse_show: [HWND; 3],
+    caret_sw: [HWND; 3],
+    mouse_sw: [HWND; 3],
+    caret_nums: [HWND; 3],
+    mouse_nums: [HWND; 3],
+    caret_preview: HWND,
+    mouse_preview: HWND,
+    mouse_expand: HWND,
+    autoswitch: HWND,
+    autostart: HWND,
+    log_combo: HWND,
+    apply: HWND,
+    close: HWND,
+    status: HWND,
+    /// (hwnd, 逻辑 x, y, w, h)——展开态坐标，relayout 按 DPI/折叠重设
+    pos: Vec<(HWND, i32, i32, i32, i32)>,
+    /// (hwnd, 字体种类 0 常规 / 1 标题 / 2 小号)
+    fonts: Vec<(HWND, u8)>,
+    /// 鼠标卡片详情控件（折叠时隐藏）
+    mouse_detail: Vec<HWND>,
 }
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn outer_size(scale: i32) -> (i32, i32) {
-    // 客户区 470×460 逻辑像素，加上标题栏/边框得到窗口外框
+unsafe fn set_text(h: HWND, s: &str) {
+    let w = wide(s);
+    let _ = SetWindowTextW(h, PCWSTR(w.as_ptr()));
+}
+
+fn client_height(expanded: bool) -> i32 {
+    let mouse_h = if expanded { CARD_H } else { MOUSE_COLLAPSED_H };
+    let general_top = 16 + CARD_H + CARD_GAP + mouse_h + CARD_GAP;
+    let buttons_y = general_top + GENERAL_H + 16;
+    buttons_y + 32 + 16
+}
+
+fn outer_size(dpi: i32, client_h: i32) -> (i32, i32) {
+    let sc = |v: i32| (v as f32 * dpi as f32 / 96.0).round() as i32;
+    let mut r = RECT {
+        left: 0,
+        top: 0,
+        right: sc(WIN_W),
+        bottom: sc(client_h),
+    };
     unsafe {
-        let mut r = RECT { left: 0, top: 0, right: 470 * scale, bottom: 444 * scale };
-        let _ = windows::Win32::UI::WindowsAndMessaging::AdjustWindowRectEx(
+        let _ = AdjustWindowRectExForDpi(
             &mut r,
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
-            false,
-            WINDOW_EX_STYLE(0),
+            BOOL::from(false),
+            windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE(0),
+            dpi as u32,
         );
-        (r.right - r.left, r.bottom - r.top)
     }
+    (r.right - r.left, r.bottom - r.top)
 }
 
-fn px(v: i32, scale: i32) -> i32 {
-    v * scale
-}
-
-unsafe fn make_font(scale: i32) -> HFONT {
-    let face = wide("XHei"); // 本机已装 XHei（TrueType）；缺字体时 GDI 自动替换，不影响启动
-    CreateFontW(
-        -12 * scale,
-        0,
-        0,
-        0,
-        FW_NORMAL.0 as i32,
-        0,
-        0,
-        0,
-        DEFAULT_CHARSET.0 as u32,
-        windows::Win32::Graphics::Gdi::OUT_DEFAULT_PRECIS.0 as u32,
-        windows::Win32::Graphics::Gdi::CLIP_DEFAULT_PRECIS.0 as u32,
-        CLEARTYPE_QUALITY.0 as u32,
-        windows::Win32::Graphics::Gdi::DEFAULT_PITCH.0 as u32,
-        PCWSTR(face.as_ptr()),
-    )
-}
-
-unsafe fn ctl(
-    parent: HWND,
-    class: PCWSTR,
-    text: &str,
-    style: u32,
-    rect: (i32, i32, i32, i32),
-    id: i32,
-    font: HFONT,
-) -> HWND {
-    let t = wide(text);
-    let inst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
-    let menu = HMENU(id as isize as *mut core::ffi::c_void);
-    let hwnd = CreateWindowExW(
-        WINDOW_EX_STYLE(0),
-        class,
-        PCWSTR(t.as_ptr()),
-        WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | style),
-        rect.0,
-        rect.1,
-        rect.2,
-        rect.3,
-        Some(&parent),
-        Some(&menu),
-        Some(&inst),
-        None,
-    )
-    .unwrap_or_default();
-    let _ = SendMessageW(hwnd, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
-    hwnd
-}
-
-unsafe fn get_text(h: HWND) -> String {
-    let mut buf = [0u16; 64];
-    let n = GetWindowTextW(h, &mut buf);
-    String::from_utf16_lossy(&buf[..n.max(0) as usize]).trim().to_string()
-}
-
-unsafe fn set_check(h: HWND, on: bool) {
-    let _ = SendMessageW(
-        h,
-        BM_SETCHECK,
-        WPARAM(if on { BST_CHECKED } else { 0 }),
-        LPARAM(0),
-    );
-}
-
-unsafe fn get_check(h: HWND) -> bool {
-    SendMessageW(h, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 == BST_CHECKED as isize
-}
-
-fn parse_color_field(s: &str) -> Option<u32> {
-    let clean = s.trim().trim_start_matches('#');
-    if (clean.len() == 6 || clean.len() == 8) && clean.chars().all(|c| c.is_ascii_hexdigit()) {
-        Some(crate::config::parse_color(clean))
-    } else {
-        None
-    }
-}
-
-fn parse_int_field(s: &str, lo: i32, hi: i32) -> Option<i32> {
-    s.trim().parse::<i32>().ok().filter(|v| (lo..=hi).contains(v))
-}
-
-/// 打开设置窗口（模态于托盘主线程）；已在打开时只把窗口提到前面
 pub fn open() {
     if OPEN.swap(true, Ordering::SeqCst) {
         return;
     }
     unsafe {
-        let mut scale = {
-            let mut p = windows::Win32::Foundation::POINT::default();
-            let _ = GetCursorPos(&mut p);
-            (crate::dpi::monitor_dpi(p.x, p.y) as i32 / 96).max(1)
-        };
-        let inst: HINSTANCE = match GetModuleHandleW(None) {
-            Ok(i) => i.into(),
+        let inst = match GetModuleHandleW(None) {
+            Ok(i) => i,
             Err(_) => {
                 OPEN.store(false, Ordering::SeqCst);
                 return;
             }
         };
+        let icon = LoadIconW(inst, PCWSTR(1 as _)).unwrap_or_default();
         let wc = WNDCLASSW {
             lpfnWndProc: Some(wnd_proc),
-            hInstance: inst,
+            hInstance: inst.into(),
             lpszClassName: w!("IMEIndicator_Settings"),
-            hIcon: HICON::default(),
+            hIcon: icon,
             ..Default::default()
         };
         RegisterClassW(&wc);
 
-        let (w, h) = outer_size(scale);
+        let mut p = windows::Win32::Foundation::POINT::default();
+        let _ = GetCursorPos(&mut p);
+        let dpi0 = (crate::dpi::monitor_dpi(p.x, p.y) as i32).max(96);
+        let (w0, h0) = outer_size(dpi0, client_height(true));
         let sw = GetSystemMetrics(SM_CXSCREEN);
         let sh = GetSystemMetrics(SM_CYSCREEN);
         let mut work = RECT::default();
@@ -248,31 +181,24 @@ pub fn open() {
             Some(&mut work as *mut _ as *mut core::ffi::c_void),
             SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
         );
-        let (ax, ay) = if work.right > work.left {
-            (work.left, work.top)
+        let (ax, ay, aw, ah) = if work.right > work.left {
+            (work.left, work.top, work.right - work.left, work.bottom - work.top)
         } else {
-            (0, 0)
+            (0, 0, sw, sh)
         };
-        let (aw, ah) = if work.right > work.left {
-            (work.right - work.left, work.bottom - work.top)
-        } else {
-            (sw, sh)
-        };
-        let x = ax + (aw - w).max(0) / 2;
-        let y = ay + (ah - h).max(0) / 2;
 
         let hwnd = match CreateWindowExW(
-            WINDOW_EX_STYLE(0),
+            windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE(0),
             w!("IMEIndicator_Settings"),
             w!("输入指示器 · 设置"),
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
-            x,
-            y,
-            w,
-            h,
+            ax + (aw - w0).max(0) / 2,
+            ay + (ah - h0).max(0) / 2,
+            w0,
+            h0,
             None,
-            None,
-            Some(&inst),
+            HMENU::default(),
+            inst,
             None,
         ) {
             Ok(h) => h,
@@ -281,49 +207,64 @@ pub fn open() {
                 return;
             }
         };
+        let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_BIG as usize), LPARAM(icon.0 as isize));
+        let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_SMALL as usize), LPARAM(icon.0 as isize));
 
-        // 用窗口实际所在屏的 DPI 校正尺寸：PMv2 进程下 GetDpiForWindow 才是权威值，
-        // monitor_dpi 万一拿到 96 兜底，这里也能救回来，避免 200% 屏上出现一半大小的窗口
-        let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) as i32;
-        scale = (dpi / 96).max(1);
-        let (w, h) = outer_size(scale);
-        let x = ax + (aw - w).max(0) / 2;
-        let y = ay + (ah - h).max(0) / 2;
-        let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
-            hwnd,
-            None,
-            x,
-            y,
-            w,
-            h,
-            windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER
-                | windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
-        );
+        let dpi = (GetDpiForWindow(hwnd) as i32).max(96);
+        let theme = Theme::new(dpi);
+        let mica = theme::apply_chrome(hwnd, theme.dark);
+        crate::ui::set_theme(theme);
+        crate::ui::theme_mut().mica = mica;
+        widgets::register_classes();
 
-        let font = make_font(scale);
         let mut ui = Box::new(Ui {
-            font,
-            scale,
-            swatches: [0; 6],
-            h: Vec::new(),
+            dirty: false,
+            loading: true,
+            mouse_expanded: true,
+            caret_enable: HWND::default(),
+            mouse_enable: HWND::default(),
+            caret_show: [HWND::default(); 3],
+            mouse_show: [HWND::default(); 3],
+            caret_sw: [HWND::default(); 3],
+            mouse_sw: [HWND::default(); 3],
+            caret_nums: [HWND::default(); 3],
+            mouse_nums: [HWND::default(); 3],
+            caret_preview: HWND::default(),
+            mouse_preview: HWND::default(),
+            mouse_expand: HWND::default(),
+            autoswitch: HWND::default(),
+            autostart: HWND::default(),
+            log_combo: HWND::default(),
+            apply: HWND::default(),
+            close: HWND::default(),
+            status: HWND::default(),
+            pos: Vec::new(),
+            fonts: Vec::new(),
+            mouse_detail: Vec::new(),
         });
         build_controls(hwnd, &mut ui);
         let ui_ptr = Box::into_raw(ui);
-        windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
-            hwnd,
-            windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
-            ui_ptr as isize,
-        );
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, ui_ptr as isize);
         fill_from_config(ui_ptr);
+        relayout(hwnd, &mut *ui_ptr);
+        resize_window(hwnd, &*ui_ptr);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = UpdateWindow(hwnd);
+        // WM_SETTINGCHANGE 广播在不同宿主下不保证送达，用 2s 轮询兜底跟随系统深/浅色
+        let timer = SetTimer(hwnd, THEME_TIMER_ID, 2000, None);
+        log::debug!("[ui] theme timer id={timer}");
 
-        // 嵌套消息循环：只跑本窗，WM_QUIT 交还给外层托盘循环
         let mut msg = MSG::default();
         while IsWindow(hwnd).as_bool() {
             let r = GetMessageW(&mut msg, None, 0, 0).0;
-            if r <= 0 {
+            if r == 0 {
+                // 收到退出消息：交回主消息循环，由托盘窗口决定进程退出
                 PostQuitMessage(msg.wParam.0 as i32);
+                break;
+            }
+            if r < 0 {
+                // 不能把获取消息失败当成退出：此前这里 PostQuitMessage 会让整个托盘进程消失
+                log::error!("[ui] settings GetMessageW 失败，退出设置窗循环");
                 break;
             }
             let _ = TranslateMessage(&msg);
@@ -333,291 +274,672 @@ pub fn open() {
     OPEN.store(false, Ordering::SeqCst);
 }
 
-/// 创建全部控件（坐标按 96 DPI 逻辑像素，`s` 为缩放倍数）
-///
-/// 布局按「客户区 470×460 逻辑像素」排；窗口实际大小由 AdjustWindowRectEx
-/// 把标题栏/边框算进去，保证 200% 屏上也不会把底部按钮挤出屏幕。
-unsafe fn build_controls(hwnd: HWND, ui: &mut Ui) {
-    let s = ui.scale;
-    let f = ui.font;
-    let mut push = |h: HWND| ui.h.push(h);
-
-    // 组 1：文本插入符
-    push(ctl(hwnd, w!("BUTTON"), "文本插入符", BS_GROUPBOX, (px(10, s), px(6, s), px(450, s), px(150, s)), 0, f));
-    push(ctl(hwnd, w!("BUTTON"), "启用", BS_AUTOCHECKBOX, (px(22, s), px(28, s), px(64, s), px(22, s)), ID_CARET_ENABLE, f));
-    push(ctl(hwnd, w!("BUTTON"), "中文显示", BS_AUTOCHECKBOX, (px(96, s), px(28, s), px(90, s), px(22, s)), ID_CARET_CN, f));
-    push(ctl(hwnd, w!("BUTTON"), "英文显示", BS_AUTOCHECKBOX, (px(196, s), px(28, s), px(90, s), px(22, s)), ID_CARET_EN, f));
-    push(ctl(hwnd, w!("BUTTON"), "大写显示", BS_AUTOCHECKBOX, (px(296, s), px(28, s), px(90, s), px(22, s)), ID_CARET_CAPS, f));
-
-    push(ctl(hwnd, w!("STATIC"), "颜色", SS_LEFT | SS_CENTERIMAGE, (px(22, s), px(56, s), px(40, s), px(23, s)), 0, f));
-    push(ctl(hwnd, w!("STATIC"), "●", SS_LEFT | SS_CENTERIMAGE, (px(62, s), px(58, s), px(18, s), px(20, s)), SW_CARET_CN, f));
-    push(ctl(hwnd, w!("EDIT"), "", ES_AUTOHSCROLL | WS_BORDER, (px(82, s), px(56, s), px(86, s), px(23, s)), ID_CARET_COLOR_CN, f));
-    push(ctl(hwnd, w!("STATIC"), "●", SS_LEFT | SS_CENTERIMAGE, (px(178, s), px(58, s), px(18, s), px(20, s)), SW_CARET_EN, f));
-    push(ctl(hwnd, w!("EDIT"), "", ES_AUTOHSCROLL | WS_BORDER, (px(198, s), px(56, s), px(86, s), px(23, s)), ID_CARET_COLOR_EN, f));
-    push(ctl(hwnd, w!("STATIC"), "●", SS_LEFT | SS_CENTERIMAGE, (px(294, s), px(58, s), px(18, s), px(20, s)), SW_CARET_CAPS, f));
-    push(ctl(hwnd, w!("EDIT"), "", ES_AUTOHSCROLL | WS_BORDER, (px(314, s), px(56, s), px(86, s), px(23, s)), ID_CARET_COLOR_CAPS, f));
-
-    push(ctl(hwnd, w!("STATIC"), "大小", SS_LEFT | SS_CENTERIMAGE, (px(22, s), px(90, s), px(34, s), px(23, s)), 0, f));
-    push(ctl(hwnd, w!("EDIT"), "", ES_AUTOHSCROLL | ES_NUMBER | WS_BORDER, (px(60, s), px(90, s), px(46, s), px(23, s)), ID_CARET_SIZE, f));
-    push(ctl(hwnd, w!("STATIC"), "偏移X", SS_LEFT | SS_CENTERIMAGE, (px(114, s), px(90, s), px(44, s), px(23, s)), 0, f));
-    push(ctl(hwnd, w!("EDIT"), "", ES_AUTOHSCROLL | WS_BORDER, (px(162, s), px(90, s), px(46, s), px(23, s)), ID_CARET_OFF_X, f));
-    push(ctl(hwnd, w!("STATIC"), "偏移Y", SS_LEFT | SS_CENTERIMAGE, (px(216, s), px(90, s), px(44, s), px(23, s)), 0, f));
-    push(ctl(hwnd, w!("EDIT"), "", ES_AUTOHSCROLL | WS_BORDER, (px(264, s), px(90, s), px(46, s), px(23, s)), ID_CARET_OFF_Y, f));
-    push(ctl(hwnd, w!("STATIC"), "（96 DPI 逻辑像素，颜色格式 #RRGGBBAA）", SS_LEFT, (px(22, s), px(122, s), px(420, s), px(20, s)), 0, f));
-
-    // 组 2：鼠标指示器
-    let y0 = 166;
-    push(ctl(hwnd, w!("BUTTON"), "鼠标指示器", BS_GROUPBOX, (px(10, s), px(y0, s), px(450, s), px(132, s)), 0, f));
-    push(ctl(hwnd, w!("BUTTON"), "启用", BS_AUTOCHECKBOX, (px(22, s), px(y0 + 22, s), px(64, s), px(22, s)), ID_MOUSE_ENABLE, f));
-    push(ctl(hwnd, w!("BUTTON"), "中文显示", BS_AUTOCHECKBOX, (px(96, s), px(y0 + 22, s), px(90, s), px(22, s)), ID_MOUSE_CN, f));
-    push(ctl(hwnd, w!("BUTTON"), "英文显示", BS_AUTOCHECKBOX, (px(196, s), px(y0 + 22, s), px(90, s), px(22, s)), ID_MOUSE_EN, f));
-    push(ctl(hwnd, w!("BUTTON"), "大写显示", BS_AUTOCHECKBOX, (px(296, s), px(y0 + 22, s), px(90, s), px(22, s)), ID_MOUSE_CAPS, f));
-
-    push(ctl(hwnd, w!("STATIC"), "颜色", SS_LEFT | SS_CENTERIMAGE, (px(22, s), px(y0 + 50, s), px(40, s), px(23, s)), 0, f));
-    push(ctl(hwnd, w!("STATIC"), "●", SS_LEFT | SS_CENTERIMAGE, (px(62, s), px(y0 + 52, s), px(18, s), px(20, s)), SW_MOUSE_CN, f));
-    push(ctl(hwnd, w!("EDIT"), "", ES_AUTOHSCROLL | WS_BORDER, (px(82, s), px(y0 + 50, s), px(86, s), px(23, s)), ID_MOUSE_COLOR_CN, f));
-    push(ctl(hwnd, w!("STATIC"), "●", SS_LEFT | SS_CENTERIMAGE, (px(178, s), px(y0 + 52, s), px(18, s), px(20, s)), SW_MOUSE_EN, f));
-    push(ctl(hwnd, w!("EDIT"), "", ES_AUTOHSCROLL | WS_BORDER, (px(198, s), px(y0 + 50, s), px(86, s), px(23, s)), ID_MOUSE_COLOR_EN, f));
-    push(ctl(hwnd, w!("STATIC"), "●", SS_LEFT | SS_CENTERIMAGE, (px(294, s), px(y0 + 52, s), px(18, s), px(20, s)), SW_MOUSE_CAPS, f));
-    push(ctl(hwnd, w!("EDIT"), "", ES_AUTOHSCROLL | WS_BORDER, (px(314, s), px(y0 + 50, s), px(86, s), px(23, s)), ID_MOUSE_COLOR_CAPS, f));
-
-    push(ctl(hwnd, w!("STATIC"), "大小", SS_LEFT | SS_CENTERIMAGE, (px(22, s), px(y0 + 84, s), px(34, s), px(23, s)), 0, f));
-    push(ctl(hwnd, w!("EDIT"), "", ES_AUTOHSCROLL | ES_NUMBER | WS_BORDER, (px(60, s), px(y0 + 84, s), px(46, s), px(23, s)), ID_MOUSE_SIZE, f));
-    push(ctl(hwnd, w!("STATIC"), "偏移X", SS_LEFT | SS_CENTERIMAGE, (px(114, s), px(y0 + 84, s), px(44, s), px(23, s)), 0, f));
-    push(ctl(hwnd, w!("EDIT"), "", ES_AUTOHSCROLL | WS_BORDER, (px(162, s), px(y0 + 84, s), px(46, s), px(23, s)), ID_MOUSE_OFF_X, f));
-    push(ctl(hwnd, w!("STATIC"), "偏移Y", SS_LEFT | SS_CENTERIMAGE, (px(216, s), px(y0 + 84, s), px(44, s), px(23, s)), 0, f));
-    push(ctl(hwnd, w!("EDIT"), "", ES_AUTOHSCROLL | WS_BORDER, (px(264, s), px(y0 + 84, s), px(46, s), px(23, s)), ID_MOUSE_OFF_Y, f));
-
-    // 组 3：其它
-    push(ctl(hwnd, w!("BUTTON"), "其它", BS_GROUPBOX, (px(10, s), px(310, s), px(450, s), px(86, s)), 0, f));
-    push(ctl(hwnd, w!("BUTTON"), "自动切换输入法", BS_AUTOCHECKBOX, (px(22, s), px(332, s), px(130, s), px(22, s)), ID_AUTOSWITCH, f));
-    push(ctl(hwnd, w!("BUTTON"), "开机自启", BS_AUTOCHECKBOX, (px(170, s), px(332, s), px(100, s), px(22, s)), ID_AUTOSTART, f));
-    push(ctl(hwnd, w!("STATIC"), "日志级别", SS_LEFT | SS_CENTERIMAGE, (px(22, s), px(363, s), px(60, s), px(23, s)), 0, f));
-    push(ctl(hwnd, w!("COMBOBOX"), "", CBS_DROPDOWNLIST, (px(86, s), px(362, s), px(90, s), px(200, s)), ID_LOG_LEVEL, f));
-
-    // 按钮与状态
-    push(ctl(hwnd, w!("BUTTON"), "应用", BS_PUSHBUTTON, (px(256, s), px(408, s), px(92, s), px(28, s)), ID_APPLY, f));
-    push(ctl(hwnd, w!("BUTTON"), "关闭", BS_PUSHBUTTON, (px(358, s), px(408, s), px(92, s), px(28, s)), ID_CLOSE, f));
-    push(ctl(hwnd, w!("STATIC"), "", SS_LEFT, (px(22, s), px(414, s), px(220, s), px(20, s)), ID_STATUS, f));
+unsafe fn track(ui: &mut Ui, h: HWND, x: i32, y: i32, w: i32, hh: i32, font_kind: u8) -> HWND {
+    ui.pos.push((h, x, y, w, hh));
+    ui.fonts.push((h, font_kind));
+    h
 }
-/// 用当前配置填充控件
-unsafe fn fill_from_config(ui: *mut Ui) {
+
+unsafe fn label(
+    ui: &mut Ui,
+    parent: HWND,
+    t: &Theme,
+    text: &str,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    small: bool,
+) -> HWND {
+    let hwnd = widgets::create_label(parent, text, t.sc(x), t.sc(y), t.sc(w), t.sc(h), small);
+    track(ui, hwnd, x, y, w, h, if small { 2 } else { 0 })
+}
+
+unsafe fn switch(
+    ui: &mut Ui,
+    parent: HWND,
+    t: &Theme,
+    id: i32,
+    x: i32,
+    y: i32,
+    checked: bool,
+) -> HWND {
+    let hwnd = widgets::create_switch(parent, id, t.sc(x), t.sc(y), t.sc(40), t.sc(20), checked);
+    track(ui, hwnd, x, y, 40, 20, 0)
+}
+
+unsafe fn swatch(ui: &mut Ui, parent: HWND, t: &Theme, id: i32, x: i32, y: i32) -> HWND {
+    let hwnd = widgets::create_swatch(parent, id, t.sc(x), t.sc(y), t.sc(24), 0xFF00_0000);
+    track(ui, hwnd, x, y, 24, 24, 0)
+}
+
+unsafe fn button(
+    ui: &mut Ui,
+    parent: HWND,
+    t: &Theme,
+    id: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    primary: bool,
+    text: &str,
+) -> HWND {
+    let hwnd = widgets::create_button(parent, id, t.sc(x), t.sc(y), t.sc(w), t.sc(h), primary, text);
+    track(ui, hwnd, x, y, w, h, 0)
+}
+
+/// 数字组：三列「标签 + 输入框 + px」
+unsafe fn number_group(
+    ui: &mut Ui,
+    hwnd: HWND,
+    t: &Theme,
+    ids: [i32; 3],
+    titles: [&str; 3],
+    card_x: i32,
+    top: i32,
+    size_range: [i32; 2],
+) -> [HWND; 3] {
+    let mut out = [HWND::default(); 3];
+    for i in 0..3 {
+        let x = card_x + CARD_PAD + i as i32 * 149;
+        label(ui, hwnd, t, titles[i], x, top, 120, 18, true);
+        let (lo, hi) = if i == 0 { (size_range[0], size_range[1]) } else { (-64, 64) };
+        let num = widgets::create_number(
+            hwnd,
+            ids[i],
+            t.sc(x),
+            t.sc(top + 18),
+            t.sc(84),
+            t.sc(30),
+            lo,
+            hi,
+            1,
+            if i == 0 { 10 } else { 0 },
+        );
+        ui.pos.push((num, x, top + 18, 84, 30));
+        out[i] = num;
+        label(ui, hwnd, t, "px", x + 88, top + 22, 24, 18, true);
+    }
+    out
+}
+
+unsafe fn build_controls(hwnd: HWND, ui: &mut Ui) {
+    let t = *crate::ui::theme();
+    let card_x = MARGIN;
+    let caret_top = 16;
+    let mouse_top = caret_top + CARD_H + CARD_GAP;
+    let general_top = mouse_top + CARD_H + CARD_GAP;
+    let row_x = card_x + CARD_PAD;
+    let switch_x = card_x + CARD_W - CARD_PAD - 40;
+
+    // ---------------- 文本插入符 ----------------
+    ui.caret_enable = switch(ui, hwnd, &t, ID_CARET_ENABLE, switch_x, caret_top + 10, false);
+    for i in 0..3 {
+        let y = caret_top + 42 + i as i32 * ROW_H;
+        ui.caret_sw[i] = swatch(ui, hwnd, &t, ID_CARET_COLOR_CN + i as i32, row_x, y + 5);
+        label(ui, hwnd, &t, ["中文", "英文", "大写"][i], row_x + 36, y + 7, 80, 20, false);
+        ui.caret_show[i] = switch(ui, hwnd, &t, ID_CARET_CN + i as i32, switch_x, y + 7, false);
+    }
+    ui.caret_nums = number_group(
+        ui,
+        hwnd,
+        &t,
+        [ID_CARET_SIZE, ID_CARET_OFF_X, ID_CARET_OFF_Y],
+        ["大小", "水平偏移", "垂直偏移"],
+        card_x,
+        caret_top + 150,
+        [2, 64],
+    );
+    ui.caret_preview = widgets::create_preview(
+        hwnd,
+        t.sc(row_x),
+        t.sc(caret_top + 204),
+        t.sc(CARD_W - CARD_PAD * 2),
+        t.sc(48),
+    );
+    ui.pos.push((ui.caret_preview, row_x, caret_top + 204, CARD_W - CARD_PAD * 2, 48));
+
+    // ---------------- 鼠标指示器 ----------------
+    ui.mouse_enable = switch(ui, hwnd, &t, ID_MOUSE_ENABLE, switch_x, mouse_top + 10, false);
+    ui.mouse_expand = button(
+        ui,
+        hwnd,
+        &t,
+        ID_MOUSE_EXPAND,
+        switch_x - 8 - 64,
+        mouse_top + 8,
+        64,
+        24,
+        false,
+        "收起",
+    );
+    for i in 0..3 {
+        let y = mouse_top + 42 + i as i32 * ROW_H;
+        ui.mouse_sw[i] = swatch(ui, hwnd, &t, ID_MOUSE_COLOR_CN + i as i32, row_x, y + 5);
+        let l = label(ui, hwnd, &t, ["中文", "英文", "大写"][i], row_x + 36, y + 7, 80, 20, false);
+        ui.mouse_detail.push(l);
+        let sw = switch(ui, hwnd, &t, ID_MOUSE_CN + i as i32, switch_x, y + 7, false);
+        ui.mouse_detail.push(sw);
+    }
+    ui.mouse_nums = number_group(
+        ui,
+        hwnd,
+        &t,
+        [ID_MOUSE_SIZE, ID_MOUSE_OFF_X, ID_MOUSE_OFF_Y],
+        ["大小", "水平偏移", "垂直偏移"],
+        card_x,
+        mouse_top + 150,
+        [2, 64],
+    );
+    ui.mouse_preview = widgets::create_preview(
+        hwnd,
+        t.sc(row_x),
+        t.sc(mouse_top + 204),
+        t.sc(CARD_W - CARD_PAD * 2),
+        t.sc(48),
+    );
+    ui.pos.push((ui.mouse_preview, row_x, mouse_top + 204, CARD_W - CARD_PAD * 2, 48));
+    // 详情控件 = 鼠标卡片内除标题/折叠按钮/总开关以外的全部控件
+    for (h, x, y, _, _) in ui.pos.clone() {
+        if y >= mouse_top + 36 && y < mouse_top + CARD_H && x >= card_x {
+            if h != ui.mouse_enable && h != ui.mouse_expand && !ui.mouse_detail.contains(&h) {
+                ui.mouse_detail.push(h);
+            }
+        }
+    }
+
+    // ---------------- 常规设置 ----------------
+    label(ui, hwnd, &t, "自动切换输入法", row_x, general_top + 48, 200, 20, false);
+    ui.autoswitch = switch(ui, hwnd, &t, ID_AUTOSWITCH, switch_x, general_top + 48, false);
+    label(ui, hwnd, &t, "开机自启", row_x, general_top + 82, 200, 20, false);
+    ui.autostart = switch(ui, hwnd, &t, ID_AUTOSTART, switch_x, general_top + 82, false);
+    label(ui, hwnd, &t, "日志级别", row_x, general_top + 116, 200, 20, false);
+    ui.log_combo = widgets::create_combo(
+        hwnd,
+        ID_LOG_LEVEL,
+        t.sc(card_x + CARD_W - CARD_PAD - 120),
+        t.sc(general_top + 112),
+        t.sc(120),
+        t.sc(200),
+    );
+    ui.pos.push((
+        ui.log_combo,
+        card_x + CARD_W - CARD_PAD - 120,
+        general_top + 112,
+        120,
+        200,
+    ));
+    SendMessageW(ui.log_combo, WM_SETFONT, WPARAM(t.font.0 as usize), LPARAM(1));
+    set_combo_theme(ui.log_combo, t.dark);
+    ui.fonts.push((ui.log_combo, 0));
+
+    // ---------------- 底部 ----------------
+    let buttons_y = general_top + GENERAL_H + 16;
+    ui.status = label(ui, hwnd, &t, "", MARGIN, buttons_y + 6, 280, 20, true);
+    ui.apply = button(ui, hwnd, &t, ID_APPLY, WIN_W - MARGIN - 88 - 8 - 88, buttons_y, 88, 32, true, "应用");
+    ui.close = button(ui, hwnd, &t, ID_CLOSE, WIN_W - MARGIN - 88, buttons_y, 88, 32, false, "关闭");
+}
+
+/// 按当前 DPI 重设所有控件位置与尺寸；折叠时常规卡片及以下上移
+unsafe fn relayout(hwnd: HWND, ui: &mut Ui) {
+    let t = *crate::ui::theme();
+    let delta = if ui.mouse_expanded { 0 } else { CARD_H - MOUSE_COLLAPSED_H };
+    let general_top = 16 + CARD_H + CARD_GAP + CARD_H + CARD_GAP;
+    for (h, x, y, w, hh) in ui.pos.clone() {
+        let mut ny = y;
+        if y >= general_top {
+            ny -= delta;
+        }
+        let _ = SetWindowPos(
+            h,
+            None,
+            t.sc(x),
+            t.sc(ny),
+            t.sc(w),
+            t.sc(hh),
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+    for h in ui.mouse_detail.clone() {
+        let _ = ShowWindow(h, if ui.mouse_expanded { SW_SHOW } else { SW_HIDE });
+    }
+    set_text(ui.mouse_expand, if ui.mouse_expanded { "收起" } else { "展开" });
+    // ALLCHILDREN：折叠/展开后子控件被移动，父窗口重绘会盖住它们，必须连带失效子窗口
+    let _ = RedrawWindow(
+        Some(&hwnd),
+        None,
+        None,
+        RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+    );
+}
+
+/// combo 下拉列表背景刷（随主题重建）
+static COMBO_BRUSH: AtomicIsize = AtomicIsize::new(0);
+
+unsafe fn combo_brush() -> HBRUSH {
+    let cur = COMBO_BRUSH.load(Ordering::SeqCst);
+    if cur != 0 {
+        return HBRUSH(cur as *mut core::ffi::c_void);
+    }
+    let b = CreateSolidBrush(crate::ui::theme().control_bg);
+    COMBO_BRUSH.store(b.0 as isize, Ordering::SeqCst);
+    b
+}
+
+unsafe fn reset_combo_brush() {
+    let cur = COMBO_BRUSH.swap(0, Ordering::SeqCst);
+    if cur != 0 {
+        let _ = DeleteObject(HGDIOBJ(cur as *mut core::ffi::c_void));
+    }
+}
+
+/// 让原生 combo 跟随深浅主题（DarkMode_CFD 是 uxtheme 的组合框深色主题名）
+unsafe fn set_combo_theme(combo: HWND, dark: bool) {
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    if combo.0.is_null() {
+        return;
+    }
+    if let Ok(lib) = GetModuleHandleW(w!("uxtheme.dll")) {
+        if let Some(p) = GetProcAddress(lib, windows::core::s!("SetWindowTheme")) {
+            let f: unsafe extern "system" fn(HWND, PCWSTR, PCWSTR) -> i32 =
+                std::mem::transmute(p);
+            let name: PCWSTR = if dark { w!("DarkMode_CFD") } else { w!("") };
+            let _ = f(combo, name, PCWSTR::null());
+        }
+    }
+}
+
+unsafe fn resize_window(hwnd: HWND, ui: &Ui) {
+    let t = *crate::ui::theme();
+    let (ow, oh) = outer_size(t.dpi, client_height(ui.mouse_expanded));
+    let mut r = RECT::default();
+    let _ = GetWindowRect(hwnd, &mut r);
+    let _ = SetWindowPos(hwnd, None, r.left, r.top, ow, oh, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+unsafe fn fill_from_config(ui_ptr: *mut Ui) {
     let cfg = config_store::snapshot();
-    let u = &*ui;
-    let c = |id: i32| find_control(u, id).unwrap_or_default();
+    let ui = &mut *ui_ptr;
+    ui.loading = true;
 
-    set_check(c(ID_CARET_ENABLE), cfg.caret_enable);
-    set_check(c(ID_CARET_CN), cfg.caret_show_cn);
-    set_check(c(ID_CARET_EN), cfg.caret_show_en);
-    set_check(c(ID_CARET_CAPS), cfg.caret_show_caps);
-    set_text(c(ID_CARET_COLOR_CN), &color_to_hex(cfg.caret_color_cn));
-    set_text(c(ID_CARET_COLOR_EN), &color_to_hex(cfg.caret_color_en));
-    set_text(c(ID_CARET_COLOR_CAPS), &color_to_hex(cfg.caret_color_caps));
-    set_text(c(ID_CARET_SIZE), &cfg.caret_size.to_string());
-    set_text(c(ID_CARET_OFF_X), &cfg.caret_offset_x.to_string());
-    set_text(c(ID_CARET_OFF_Y), &cfg.caret_offset_y.to_string());
+    widgets::set_checked(ui.caret_enable, cfg.caret_enable);
+    for (i, v) in [
+        cfg.caret_show_cn,
+        cfg.caret_show_en,
+        cfg.caret_show_caps,
+    ]
+    .iter()
+    .enumerate()
+    {
+        widgets::set_checked(ui.caret_show[i], *v);
+    }
+    widgets::set_checked(ui.mouse_enable, cfg.mouse_enable);
+    for (i, v) in [
+        cfg.mouse_show_cn,
+        cfg.mouse_show_en,
+        cfg.mouse_show_caps,
+    ]
+    .iter()
+    .enumerate()
+    {
+        widgets::set_checked(ui.mouse_show[i], *v);
+    }
+    for (i, c) in [cfg.caret_color_cn, cfg.caret_color_en, cfg.caret_color_caps].iter().enumerate() {
+        widgets::set_swatch_color(ui.caret_sw[i], *c);
+    }
+    for (i, c) in [cfg.mouse_color_cn, cfg.mouse_color_en, cfg.mouse_color_caps].iter().enumerate() {
+        widgets::set_swatch_color(ui.mouse_sw[i], *c);
+    }
+    widgets::set_number_value(ui.caret_nums[0], cfg.caret_size);
+    widgets::set_number_value(ui.caret_nums[1], cfg.caret_offset_x);
+    widgets::set_number_value(ui.caret_nums[2], cfg.caret_offset_y);
+    widgets::set_number_value(ui.mouse_nums[0], cfg.mouse_size);
+    widgets::set_number_value(ui.mouse_nums[1], cfg.mouse_offset_x);
+    widgets::set_number_value(ui.mouse_nums[2], cfg.mouse_offset_y);
 
-    set_check(c(ID_MOUSE_ENABLE), cfg.mouse_enable);
-    set_check(c(ID_MOUSE_CN), cfg.mouse_show_cn);
-    set_check(c(ID_MOUSE_EN), cfg.mouse_show_en);
-    set_check(c(ID_MOUSE_CAPS), cfg.mouse_show_caps);
-    set_text(c(ID_MOUSE_COLOR_CN), &color_to_hex(cfg.mouse_color_cn));
-    set_text(c(ID_MOUSE_COLOR_EN), &color_to_hex(cfg.mouse_color_en));
-    set_text(c(ID_MOUSE_COLOR_CAPS), &color_to_hex(cfg.mouse_color_caps));
-    set_text(c(ID_MOUSE_SIZE), &cfg.mouse_size.to_string());
-    set_text(c(ID_MOUSE_OFF_X), &cfg.mouse_offset_x.to_string());
-    set_text(c(ID_MOUSE_OFF_Y), &cfg.mouse_offset_y.to_string());
+    widgets::set_checked(ui.autoswitch, cfg.autoswitch_enable);
+    widgets::set_checked(ui.autostart, crate::autostart::is_enabled());
 
-    set_check(c(ID_AUTOSWITCH), cfg.autoswitch_enable);
-    set_check(c(ID_AUTOSTART), crate::autostart::is_enabled());
-
-    let combo = c(ID_LOG_LEVEL);
     for (i, lv) in LOG_LEVELS.iter().enumerate() {
         let s = wide(lv);
-        SendMessageW(combo, CB_ADDSTRING, WPARAM(0), LPARAM(s.as_ptr() as isize));
+        SendMessageW(ui.log_combo, CB_ADDSTRING, WPARAM(0), LPARAM(s.as_ptr() as isize));
         if *lv == cfg.log_level.as_str() {
-            SendMessageW(combo, CB_SETCURSEL, WPARAM(i), LPARAM(0));
+            SendMessageW(ui.log_combo, CB_SETCURSEL, WPARAM(i), LPARAM(0));
         }
     }
 
-    (*ui).swatches = [
-        cfg.caret_color_cn,
-        cfg.caret_color_en,
-        cfg.caret_color_caps,
-        cfg.mouse_color_cn,
-        cfg.mouse_color_en,
-        cfg.mouse_color_caps,
-    ];
-    for id in [SW_CARET_CN, SW_CARET_EN, SW_CARET_CAPS, SW_MOUSE_CN, SW_MOUSE_EN, SW_MOUSE_CAPS] {
-        if let Some(w) = find_control(u, id) {
-            let _ = InvalidateRect(Some(&w), None, true);
-        }
+    // 鼠标卡片：关闭时默认收起，但保留全部值
+    ui.mouse_expanded = cfg.mouse_enable;
+    ui.loading = false;
+    refresh_previews(ui);
+    update_dirty_ui(ui);
+}
+
+unsafe fn refresh_previews(ui: &Ui) {
+    let mk = |sw: &[HWND; 3], nums: &[HWND; 3]| PreviewData {
+        size: widgets::number_value(nums[0]).unwrap_or(10),
+        ox: widgets::number_value(nums[1]).unwrap_or(0),
+        oy: widgets::number_value(nums[2]).unwrap_or(0),
+        colors: [
+            widgets::swatch_color(sw[0]),
+            widgets::swatch_color(sw[1]),
+            widgets::swatch_color(sw[2]),
+        ],
+    };
+    widgets::set_preview(ui.caret_preview, mk(&ui.caret_sw, &ui.caret_nums));
+    widgets::set_preview(ui.mouse_preview, mk(&ui.mouse_sw, &ui.mouse_nums));
+}
+
+unsafe fn update_dirty_ui(ui: &Ui) {
+    let _ = EnableWindow(ui.apply, BOOL::from(ui.dirty));
+    set_text(ui.status, if ui.dirty { "有未应用的更改" } else { "" });
+    let _ = InvalidateRect(Some(&ui.status), None, true);
+}
+
+unsafe fn mark_dirty(ui: &mut Ui) {
+    if ui.loading {
+        return;
     }
-}
-unsafe fn set_text(h: HWND, s: &str) {
-    let w = wide(s);
-    let _ = SetWindowTextW(h, PCWSTR(w.as_ptr()));
-}
-
-fn find_control(ui: &Ui, id: i32) -> Option<HWND> {
-    // 控件句柄顺序与 ID 无关，按创建顺序做一次线性扫：用 GetDlgCtrlID 反查
-    use windows::Win32::UI::WindowsAndMessaging::GetDlgCtrlID;
-    ui.h.iter().copied().find(|w| unsafe { GetDlgCtrlID(*w) == id })
+    ui.dirty = true;
+    refresh_previews(ui);
+    update_dirty_ui(ui);
 }
 
-/// 读取界面 → 校验 → 写回配置
-unsafe fn apply_ui(ui: *mut Ui) -> Result<(), String> {
-    let u = &*ui;
-    let c = |id: i32| find_control(u, id).unwrap_or_default();
-    let color = |id: i32| parse_color_field(&get_text(c(id)));
-    let int = |id: i32, lo: i32, hi: i32| parse_int_field(&get_text(c(id)), lo, hi);
-    let check = |id: i32| get_check(c(id));
+unsafe fn apply_ui(ui: &mut Ui) -> Result<(), String> {
+    let sw = |arr: &[HWND; 3], i: usize| widgets::swatch_color(arr[i]);
+    let num = |arr: &[HWND; 3], i: usize, lo: i32, hi: i32, name: &str| -> Result<i32, String> {
+        widgets::number_value(arr[i])
+            .filter(|v| (lo..=hi).contains(v))
+            .ok_or_else(|| format!("{name} 需在 {lo}–{hi} 之间"))
+    };
 
-    let c_cn = color(ID_CARET_COLOR_CN).ok_or("插入符·中文颜色格式不对（要 #RRGGBB 或 #RRGGBBAA）")?;
-    let c_en = color(ID_CARET_COLOR_EN).ok_or("插入符·英文颜色格式不对")?;
-    let c_caps = color(ID_CARET_COLOR_CAPS).ok_or("插入符·大写颜色格式不对")?;
-    let m_cn = color(ID_MOUSE_COLOR_CN).ok_or("鼠标·中文颜色格式不对")?;
-    let m_en = color(ID_MOUSE_COLOR_EN).ok_or("鼠标·英文颜色格式不对")?;
-    let m_caps = color(ID_MOUSE_COLOR_CAPS).ok_or("鼠标·大写颜色格式不对")?;
+    let caret_size = num(&ui.caret_nums, 0, 2, 64, "插入符大小")?;
+    let caret_ox = num(&ui.caret_nums, 1, -64, 64, "插入符水平偏移")?;
+    let caret_oy = num(&ui.caret_nums, 2, -64, 64, "插入符垂直偏移")?;
+    let mouse_size = num(&ui.mouse_nums, 0, 2, 64, "鼠标大小")?;
+    let mouse_ox = num(&ui.mouse_nums, 1, -64, 64, "鼠标水平偏移")?;
+    let mouse_oy = num(&ui.mouse_nums, 2, -64, 64, "鼠标垂直偏移")?;
 
-    let caret_size = int(ID_CARET_SIZE, 2, 64).ok_or("插入符大小要在 2–64")?;
-    let caret_ox = int(ID_CARET_OFF_X, -64, 64).ok_or("插入符偏移 X 要在 -64–64")?;
-    let caret_oy = int(ID_CARET_OFF_Y, -64, 64).ok_or("插入符偏移 Y 要在 -64–64")?;
-    let mouse_size = int(ID_MOUSE_SIZE, 2, 64).ok_or("鼠标大小要在 2–64")?;
-    let mouse_ox = int(ID_MOUSE_OFF_X, -64, 64).ok_or("鼠标偏移 X 要在 -64–64")?;
-    let mouse_oy = int(ID_MOUSE_OFF_Y, -64, 64).ok_or("鼠标偏移 Y 要在 -64–64")?;
-
-    let (caret_enable, caret_cn, caret_en, caret_caps) = (
-        check(ID_CARET_ENABLE),
-        check(ID_CARET_CN),
-        check(ID_CARET_EN),
-        check(ID_CARET_CAPS),
-    );
-    let (mouse_enable, mouse_cn, mouse_en, mouse_caps) = (
-        check(ID_MOUSE_ENABLE),
-        check(ID_MOUSE_CN),
-        check(ID_MOUSE_EN),
-        check(ID_MOUSE_CAPS),
-    );
-    let auto_on = check(ID_AUTOSWITCH);
-    let autostart_on = check(ID_AUTOSTART);
-
-    let sel = SendMessageW(c(ID_LOG_LEVEL), CB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
+    let sel = SendMessageW(ui.log_combo, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
     let level = LOG_LEVELS
         .get(sel.max(0) as usize)
         .copied()
         .unwrap_or("off")
         .to_string();
 
-    // 自启动先落（失败要立刻反馈，此时配置一个字都不写）
+    let autostart_on = widgets::get_checked(ui.autostart);
     if autostart_on != crate::autostart::is_enabled() {
         crate::autostart::set_enabled(autostart_on)?;
     }
 
     config_store::update(|cfg| {
-        cfg.caret_enable = caret_enable;
-        cfg.caret_show_cn = caret_cn;
-        cfg.caret_show_en = caret_en;
-        cfg.caret_show_caps = caret_caps;
-        cfg.caret_color_cn = c_cn;
-        cfg.caret_color_en = c_en;
-        cfg.caret_color_caps = c_caps;
+        cfg.caret_enable = widgets::get_checked(ui.caret_enable);
+        cfg.caret_show_cn = widgets::get_checked(ui.caret_show[0]);
+        cfg.caret_show_en = widgets::get_checked(ui.caret_show[1]);
+        cfg.caret_show_caps = widgets::get_checked(ui.caret_show[2]);
+        cfg.caret_color_cn = sw(&ui.caret_sw, 0);
+        cfg.caret_color_en = sw(&ui.caret_sw, 1);
+        cfg.caret_color_caps = sw(&ui.caret_sw, 2);
         cfg.caret_size = caret_size;
         cfg.caret_offset_x = caret_ox;
         cfg.caret_offset_y = caret_oy;
 
-        cfg.mouse_enable = mouse_enable;
-        cfg.mouse_show_cn = mouse_cn;
-        cfg.mouse_show_en = mouse_en;
-        cfg.mouse_show_caps = mouse_caps;
-        cfg.mouse_color_cn = m_cn;
-        cfg.mouse_color_en = m_en;
-        cfg.mouse_color_caps = m_caps;
+        cfg.mouse_enable = widgets::get_checked(ui.mouse_enable);
+        cfg.mouse_show_cn = widgets::get_checked(ui.mouse_show[0]);
+        cfg.mouse_show_en = widgets::get_checked(ui.mouse_show[1]);
+        cfg.mouse_show_caps = widgets::get_checked(ui.mouse_show[2]);
+        cfg.mouse_color_cn = sw(&ui.mouse_sw, 0);
+        cfg.mouse_color_en = sw(&ui.mouse_sw, 1);
+        cfg.mouse_color_caps = sw(&ui.mouse_sw, 2);
         cfg.mouse_size = mouse_size;
         cfg.mouse_offset_x = mouse_ox;
         cfg.mouse_offset_y = mouse_oy;
 
-        cfg.autoswitch_enable = auto_on;
+        cfg.autoswitch_enable = widgets::get_checked(ui.autoswitch);
         cfg.log_level = level;
     });
     config_store::flush();
 
-    // 更新色块 + 状态文字（改完立刻可见，不用重开窗口）
-    (*ui).swatches = [c_cn, c_en, c_caps, m_cn, m_en, m_caps];
-    for id in [SW_CARET_CN, SW_CARET_EN, SW_CARET_CAPS, SW_MOUSE_CN, SW_MOUSE_EN, SW_MOUSE_CAPS] {
-        if let Some(w) = find_control(u, id) {
-            let _ = InvalidateRect(Some(&w), None, true);
-        }
-    }
-    if let Some(st) = find_control(u, ID_STATUS) {
-        set_text(st, "已应用（无需重启）");
-    }
+    ui.dirty = false;
+    update_dirty_ui(ui);
+    set_text(ui.status, "已应用（无需重启）");
     Ok(())
 }
-unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    use windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW;
-    use windows::Win32::UI::WindowsAndMessaging::{SetWindowLongPtrW, GWLP_USERDATA};
 
-    let ui_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Ui;
+unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // 诊断用：extern "system" 里的 panic 会直接终止进程，捕获后至少能记录是哪条消息
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        wnd_proc_inner(hwnd, msg, wparam, lparam)
+    })) {
+        Ok(r) => r,
+        Err(_) => {
+            log::error!("[ui] panic while handling msg {msg:#06x}");
+            LRESULT(0)
+        }
+    }
+}
+
+unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let ui_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    let ui = ui_ptr as *mut Ui;
     match msg {
         WM_COMMAND => {
+            if ui.is_null() {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
+            let ui = &mut *ui;
             let id = (wparam.0 & 0xFFFF) as i32;
+            let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
             match id {
                 ID_APPLY => {
-                    if !ui_ptr.is_null() {
-                        if let Err(e) = apply_ui(ui_ptr) {
-                            let msg = wide(&e);
-                            let title = w!("设置未应用");
-                            MessageBoxW(
-                                hwnd,
-                                PCWSTR(msg.as_ptr()),
-                                title,
-                                MB_OK | MB_ICONWARNING,
-                            );
-                        }
+                    if let Err(e) = apply_ui(ui) {
+                        let m = wide(&e);
+                        MessageBoxW(hwnd, PCWSTR(m.as_ptr()), w!("设置未应用"), MB_OK | MB_ICONWARNING);
                     }
                 }
                 ID_CLOSE => {
                     let _ = DestroyWindow(hwnd);
                 }
-                _ => {}
+                ID_MOUSE_EXPAND => {
+                    if ui.loading {
+                        return LRESULT(0);
+                    }
+                    ui.mouse_expanded = !ui.mouse_expanded;
+                    relayout(hwnd, ui);
+                    resize_window(hwnd, ui);
+                }
+                ID_CARET_COLOR_CN | ID_CARET_COLOR_EN | ID_CARET_COLOR_CAPS
+                | ID_MOUSE_COLOR_CN | ID_MOUSE_COLOR_EN | ID_MOUSE_COLOR_CAPS => {
+                    if code == 0 {
+                        let target = HWND(lparam.0 as *mut core::ffi::c_void);
+                        let cur = widgets::swatch_color(target);
+                        color_picker::open(hwnd, target, cur);
+                    }
+                }
+                _ => {
+                    if !ui.loading {
+                        mark_dirty(ui);
+                    }
+                }
             }
             LRESULT(0)
         }
-        // 静态文字/复选框/按钮统一刷白底：窗口背景是白色，不刷就会露出一块
-        // COLOR_BTNFACE 灰矩形（老式控件的默认底色），看着像贴了膏药
-        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
-            let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut core::ffi::c_void);
-            let _ = SetBkColor(hdc, COLORREF(0x00FF_FFFF));
-            if !ui_ptr.is_null() {
+        WM_COLOR_PICKED => {
+            if !ui.is_null() {
+                mark_dirty(&mut *ui);
+            }
+            LRESULT(0)
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            paint(hwnd, hdc);
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        WM_CTLCOLORSTATIC => {
+            let hdc = HDC(wparam.0 as *mut core::ffi::c_void);
+            let _ = SetBkMode(hdc, TRANSPARENT);
+            if !ui.is_null() {
+                let t = crate::ui::theme();
                 let ctrl = HWND(lparam.0 as *mut core::ffi::c_void);
-                let id = windows::Win32::UI::WindowsAndMessaging::GetDlgCtrlID(ctrl);
-                if let Some(idx) = [SW_CARET_CN, SW_CARET_EN, SW_CARET_CAPS, SW_MOUSE_CN, SW_MOUSE_EN, SW_MOUSE_CAPS]
-                    .iter()
-                    .position(|x| *x == id)
-                {
-                    let argb = (*ui_ptr).swatches[idx];
-                    let r = (argb >> 16) & 0xFF;
-                    let g = (argb >> 8) & 0xFF;
-                    let b = argb & 0xFF;
-                    let _ = SetTextColor(hdc, COLORREF(r | (g << 8) | (b << 16)));
+                let cid = windows::Win32::UI::WindowsAndMessaging::GetDlgCtrlID(ctrl);
+                let _ = SetTextColor(hdc, if cid == ID_STATUS { t.muted } else { t.text });
+            }
+            LRESULT(GetStockObject(NULL_BRUSH).0 as isize)
+        }
+        WM_CTLCOLORLISTBOX => {
+            // 深色主题下 combo 下拉列表：背景/文字跟随主题
+            if ui.is_null() {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
+            let hdc = HDC(wparam.0 as *mut core::ffi::c_void);
+            let t = crate::ui::theme();
+            let _ = SetBkColor(hdc, t.control_bg);
+            let _ = SetTextColor(hdc, t.text);
+            LRESULT(combo_brush().0 as isize)
+        }
+        WM_SETTINGCHANGE => {
+            if !ui.is_null() {
+                let t = crate::ui::theme_mut();
+                t.refresh_colors();
+                let dark = t.dark;
+                let mica = theme::apply_chrome(hwnd, dark);
+                t.mica = mica;
+                reset_combo_brush();
+                set_combo_theme((*ui).log_combo, dark);
+                let _ = InvalidateRect(Some(&hwnd), None, true);
+                let _ = InvalidateRect(Some(&(*ui).log_combo), None, true);
+                for (h, _) in (*ui).fonts.clone() {
+                    let _ = InvalidateRect(Some(&h), None, true);
                 }
             }
-            LRESULT(GetStockObject(WHITE_BRUSH).0 as isize)
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            // 系统深浅色变化兜底：广播可能因 UIPI/宿主差异丢失，2s 轮询一次注册表
+            if !ui.is_null() && wparam.0 == THEME_TIMER_ID {
+                let dark = theme::system_dark();
+                if dark != crate::ui::theme().dark {
+                    let t = crate::ui::theme_mut();
+                    t.refresh_colors();
+                    let mica = theme::apply_chrome(hwnd, dark);
+                    t.mica = mica;
+                    reset_combo_brush();
+                    set_combo_theme((*ui).log_combo, dark);
+                    let _ = RedrawWindow(
+                        Some(&hwnd),
+                        None,
+                        None,
+                        RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+                    );
+                }
+            }
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            if !ui.is_null() {
+                let ui = &mut *ui;
+                let new_dpi = (wparam.0 & 0xFFFF) as i32;
+                let rc = &*(lparam.0 as *const RECT);
+                let old = std::mem::replace(crate::ui::theme_mut(), Theme::new(new_dpi));
+                let t = *crate::ui::theme();
+                for (h, kind) in ui.fonts.clone() {
+                    let f = match kind {
+                        1 => t.font_strong,
+                        2 => t.font_small,
+                        _ => t.font,
+                    };
+                    SendMessageW(h, WM_SETFONT, WPARAM(f.0 as usize), LPARAM(1));
+                }
+                for n in ui.caret_nums.iter().chain(ui.mouse_nums.iter()) {
+                    let e = widgets::number_edit(*n);
+                    if !e.is_invalid() {
+                        SendMessageW(e, WM_SETFONT, WPARAM(t.font.0 as usize), LPARAM(1));
+                    }
+                }
+                let mica = theme::apply_chrome(hwnd, t.dark);
+                crate::ui::theme_mut().mica = mica;
+                let (ow, oh) = outer_size(new_dpi, client_height(ui.mouse_expanded));
+                let _ = SetWindowPos(hwnd, None, rc.left, rc.top, ow, oh, SWP_NOZORDER | SWP_NOACTIVATE);
+                relayout(hwnd, ui);
+                old.dispose();
+                let _ = InvalidateRect(Some(&hwnd), None, true);
+            }
+            LRESULT(0)
         }
         WM_CLOSE => {
+            log::info!("[ui] 设置窗收到 WM_CLOSE，仅关闭窗口，不退出进程");
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
         WM_DESTROY => {
-            if !ui_ptr.is_null() {
-                let _ = DeleteObject((*ui_ptr).font);
-                // 释放 Box<Ui>
-                drop(Box::from_raw(ui_ptr));
+            log::info!("[ui] 设置窗 WM_DESTROY，清理主题与控件资源");
+            let _ = KillTimer(hwnd, THEME_TIMER_ID);
+            if !ui.is_null() {
+                crate::ui::theme().dispose();
+                crate::ui::clear_theme();
+                reset_combo_brush();
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                drop(Box::from_raw(ui));
             }
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// 卡片与标题自绘
+unsafe fn paint(hwnd: HWND, hdc: HDC) {
+    let t = *crate::ui::theme();
+    let mut rc = RECT::default();
+    let _ = GetClientRect(hwnd, &mut rc);
+    if !t.mica {
+        widgets::fill_rect(hdc, rc, theme::colorref_to_argb(t.bg));
+    }
+    let ui = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Ui;
+    let expanded = !ui.is_null() && (*ui).mouse_expanded;
+    let card_x = MARGIN;
+    let caret_top = 16;
+    let mouse_top = caret_top + CARD_H + CARD_GAP;
+    let mouse_h = if expanded { CARD_H } else { MOUSE_COLLAPSED_H };
+    let general_top = mouse_top + mouse_h + CARD_GAP;
+
+    for (top, h, title) in [
+        (caret_top, CARD_H, "文本插入符"),
+        (mouse_top, mouse_h, "鼠标指示器"),
+        (general_top, GENERAL_H, "常规设置"),
+    ] {
+        let card = RECT {
+            left: t.sc(card_x),
+            top: t.sc(top),
+            right: t.sc(card_x + CARD_W),
+            bottom: t.sc(top + h),
+        };
+        widgets::fill_round_bordered(
+            hdc,
+            card,
+            t.sc(8) as f32,
+            theme::colorref_to_argb(t.card),
+            theme::colorref_to_argb(t.card_border),
+            t.sc(1),
+        );
+        let title_rc = RECT {
+            left: t.sc(card_x + CARD_PAD),
+            top: t.sc(top + 8),
+            right: t.sc(card_x + CARD_W - CARD_PAD),
+            bottom: t.sc(top + 36),
+        };
+        widgets::draw_text(
+            hdc,
+            title,
+            title_rc,
+            t.font_strong,
+            t.text,
+            windows::Win32::Graphics::Gdi::DT_LEFT
+                | windows::Win32::Graphics::Gdi::DT_VCENTER
+                | windows::Win32::Graphics::Gdi::DT_SINGLELINE,
+        );
     }
 }

@@ -228,8 +228,24 @@ pub(crate) fn get_config_path() -> PathBuf {
 // ============================================================================
 
 /// 一行 `key = value` 的原始值（已去行内注释、未去引号）
+/// 找行内注释的 `#`：引号内的 `#`（如颜色 `"#FF7800DD"`）不算注释。
+fn find_inline_comment(rhs: &str) -> Option<usize> {
+    let mut quote = false;
+    for (i, ch) in rhs.char_indices() {
+        match ch {
+            '"' => quote = !quote,
+            '#' if !quote => return Some(i),
+            _ => {}
+        }
+    }
+    None
+}
+
 fn strip_inline_comment(v: &str) -> &str {
-    v.split(" #").next().unwrap_or(v).trim()
+    match find_inline_comment(v) {
+        Some(h) => v[..h].trim(),
+        None => v.trim(),
+    }
 }
 
 fn parse_str_list(v: &str) -> Vec<String> {
@@ -649,7 +665,7 @@ pub fn patch_text(original: &str, cfg: &Config) -> (String, usize) {
                     continue;
                 }
                 // 保留行尾注释（连同值与原注释之间的空白一起保留）
-                let comment = match rhs.find('#') {
+                let comment = match find_inline_comment(rhs) {
                     Some(h) => {
                         let before = &rhs[..h];
                         let gap = &before[before.trim_end().len()..];
@@ -815,6 +831,27 @@ mod tests {
         assert!(patched.contains("my_custom = \"keep me\""));
         // 其余键必须原样，不得被格式化重写
         assert!(patched.contains("[log]\n# 日志级别: off/error/warn/info/debug/trace。非 off 时写入数据目录 latest.log\nlevel = \"off\""));
+    }
+
+    #[test]
+    fn patch_color_keeps_quoted_hash_intact() {
+        // 颜色值内含 `#`，不能被误判为行内注释（历史 bug：改色会把旧值拼在行尾）
+        let original = generate_template().replacen(
+            "color_cn = \"#FF7800dd\"\n",
+            "color_cn = \"#FF7800dd\"  # 中文色\n",
+            1,
+        );
+        let (mut cfg, errors) = parse_text(&original);
+        assert!(errors.is_empty());
+        cfg.caret_color_cn = 0xFFFF0000;
+        let (patched, changed) = patch_text(&original, &cfg);
+        assert_eq!(changed, 1, "{patched}");
+        assert!(patched.contains("color_cn = \"#FF0000FF\"  # 中文色"), "{patched}");
+        // 再 patch 一次必须幂等
+        let (cfg2, _) = parse_text(&patched);
+        let (again, changed2) = patch_text(&patched, &cfg2);
+        assert_eq!(changed2, 0);
+        assert_eq!(again, patched);
     }
 
     #[test]

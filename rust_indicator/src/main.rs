@@ -6,6 +6,7 @@ mod config;
 mod config_store;
 mod config_watch;
 mod cursor_detector;
+mod diag;
 mod dpi;
 mod ime_comp;
 mod ime_detector;
@@ -16,6 +17,7 @@ mod overlay;
 mod settings;
 mod state;
 mod tray;
+mod ui;
 mod wps_caret;
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -59,12 +61,41 @@ fn style_of(cfg: &config::Config, caret: bool) -> Style {
 }
 
 fn main() {
+    // 看门狗模式：不初始化配置/托盘，只等目标进程退出并记录退出码
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(i) = args.iter().position(|a| a == "--watchdog") {
+        if let Some(pid) = args.get(i + 1).and_then(|s| s.parse().ok()) {
+            diag::run_watchdog(pid);
+            return;
+        }
+    }
+
     // 配置先于日志：日志级别、日志路径都要从配置来
     config_store::init();
 
     // 日志先于一切初始化：单实例检测的退出原因也要进文件。
     // 同步写（Mutex<File>），不用非阻塞 writer——日志按变化节流，量太小不值一套后台线程
     logger::init();
+
+    // 无控制台的 windows 子系统程序：panic 默认只写 stderr（看不见），转进日志文件
+    std::panic::set_hook(Box::new(|info| {
+        log::error!("[panic] {info}");
+    }));
+
+    // 原生崩溃（访问违例等）写 crash.log + minidump：WER 被关时事件查看器不会留记录
+    diag::install();
+    diag::lifecycle(&format!(
+        "START v{} pid={} exe={:?}",
+        env!("CARGO_PKG_VERSION"),
+        std::process::id(),
+        std::env::current_exe().ok()
+    ));
+    log::info!(
+        "[app] 启动 v{} pid={} exe={:?}",
+        env!("CARGO_PKG_VERSION"),
+        std::process::id(),
+        std::env::current_exe().ok()
+    );
 
     // 配置监听：外部改 config.toml 自动重载；GUI 改动防抖落盘
     config_watch::spawn();
@@ -93,6 +124,9 @@ fn main() {
         // HANDLE 无 Drop（不会误关），随作用域丢弃即可，锁归内核管理
         let _ = mutex;
     }
+
+    // 单实例锁拿到后再起看门狗：重复启动的副本会立刻 exit(0)，不必监控
+    diag::spawn_watchdog();
 
     // 初始化 GDI+ (IndicatorOverlay 内部会处理，但这里为了可能需要的图标加载，我们显示初始化)
     // 实际上 IndicatorOverlay::new 内部会调用 GdiplusStartup
@@ -126,6 +160,17 @@ fn main() {
     thread::spawn(move || {
         run_detector_loop(s_clone);
     });
+
+    // 心跳：进程若被静默结束/崩溃，日志会停在最后一条心跳，能确定死亡时间窗口
+    {
+        let started = Instant::now();
+        thread::spawn(move || loop {
+            thread::sleep(Duration::from_secs(60));
+            let up = started.elapsed().as_secs();
+            diag::lifecycle(&format!("ALIVE pid={} uptime={}s", std::process::id(), up));
+            log::debug!("[alive] pid={} uptime={}s", std::process::id(), up);
+        });
+    }
 
     // 主线程：根据配置决定是否创建系统托盘
     unsafe {
@@ -167,6 +212,8 @@ fn main() {
             
             // 这将阻塞直到用户退出（主窗口收到 WM_QUIT）
             tray.run_message_loop();
+            log::info!("[app] 消息循环退出，进入正常退出流程");
+            diag::lifecycle("EXIT message-loop");
             
             // 退出后清理
             running.store(false, Ordering::SeqCst);
