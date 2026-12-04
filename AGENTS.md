@@ -84,7 +84,7 @@ WPS 12.1 上四条通用通道全灭（`hwndCaret=0`、`OBJID_CARET` 有壳无�
 
 ### 日志（log）
 
-`[log] level`（默认 off，不建文件）控制写 exe 同目录 `latest.log` 的级别（off/error/warn/info/debug/trace，单文件追加，启动时超 1MB 删掉重写）。`logger.rs` 内置极简 `FileLogger` 实现 `log::Log`，日志来源靠消息前缀定位（`[ime_comp]`、`[caret]`）。轮询型日志（`ime_comp` 的 dlog、main 的 `last_log`）按「内容变化才打」收口，debug 级别不刷盘。
+`[log] level`（默认 off，不建文件）控制写 exe 同目录 `latest.log` 的级别（off/error/warn/info/debug/trace，单文件追加，启动时超 1MB 轮转为 `latest.prev.log`）。`logger.rs` 内置极简 `FileLogger` 实现 `log::Log`，日志来源靠消息前缀定位（`[ime_comp]`、`[caret]`）。轮询型日志（`ime_comp` 的 dlog、main 的 `last_log`）按「内容变化才打」收口，debug 级别不刷盘。托盘 `NIM_ADD` 失败会每 2s 重试（自启动可能早于 Explorer 任务栏就绪），`TaskbarCreated` 广播也会重新注册。
 
 ### 设置界面与自启动（settings.rs + autostart.rs）
 

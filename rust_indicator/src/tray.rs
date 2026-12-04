@@ -3,10 +3,10 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
-    GetMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
-    TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, HICON, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_ENDSESSION, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_USER,
-    WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    GetMessageW, KillTimer, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
+    SetTimer, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, HICON, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_ENDSESSION, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER,
+    WM_USER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, NIF_ICON, NIF_MESSAGE, NIF_TIP,
@@ -17,9 +17,13 @@ use windows::Win32::Graphics::GdiPlus::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 
 use std::path::Path;
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 const WM_TRAYICON: u32 = WM_USER + 1;
+/// Shell_NotifyIcon(NIM_ADD) 失败后的重试定时器（自启动时常早于任务栏就绪）
+const TRAY_RETRY_TIMER: usize = 2;
+const TRAY_RETRY_MS: u32 = 2000;
+static TRAY_ADD_FAIL_LOGGED: AtomicBool = AtomicBool::new(false);
 
 /// 当前托盘图标句柄。窗口过程是自由函数拿不到 TrayManager，
 /// explorer 重建任务栏后要拿原图标重新注册，只能存进程级静态。
@@ -124,6 +128,7 @@ impl TrayManager {
 
     pub fn destroy(&self) {
         unsafe {
+            let _ = KillTimer(self.hwnd, TRAY_RETRY_TIMER);
             let nid = NOTIFYICONDATAW {
                 cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
                 hWnd: self.hwnd,
@@ -136,7 +141,9 @@ impl TrayManager {
     }
 }
 
-/// 注册托盘图标：首次启动和 explorer 重启后的重建都走这里
+/// 注册托盘图标：首次启动和 explorer 重启后的重建都走这里。
+/// 自启动发生在 explorer 任务栏就绪之前时 NIM_ADD 会失败，必须定时重试，
+/// 否则进程活着但一直没图标（用户会以为程序没启动/崩了）。
 unsafe fn add_tray_icon(hwnd: HWND, icon: HICON) {
     let mut nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -155,7 +162,15 @@ unsafe fn add_tray_icon(hwnd: HWND, icon: HICON) {
     nid.szTip[..len].copy_from_slice(&tip_slice[..len]);
 
     if !Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
-        log::warn!("[tray] Shell_NotifyIcon(NIM_ADD) 失败");
+        if !TRAY_ADD_FAIL_LOGGED.swap(true, Ordering::Relaxed) {
+            log::warn!("[tray] Shell_NotifyIcon(NIM_ADD) 失败，2s 后重试");
+        }
+        SetTimer(hwnd, TRAY_RETRY_TIMER, TRAY_RETRY_MS, None);
+    } else {
+        if TRAY_ADD_FAIL_LOGGED.swap(false, Ordering::Relaxed) {
+            log::info!("[tray] 托盘图标已恢复");
+        }
+        let _ = KillTimer(hwnd, TRAY_RETRY_TIMER);
     }
 }
 
@@ -207,6 +222,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                     show_about();
                 }
                 _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TRAY_RETRY_TIMER => {
+            let icon = HICON(TRAY_ICON.load(Ordering::Relaxed));
+            if !icon.0.is_null() {
+                add_tray_icon(hwnd, icon);
             }
             LRESULT(0)
         }
