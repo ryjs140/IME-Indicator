@@ -9,7 +9,7 @@ Windows 输入法中英状态指示工具：在光标/鼠标旁显示彩色小�
 # 日志写数据目录 latest.log（默认 off 不建文件），排查时把 config.toml 的 [log] level 开到 "debug"
 cargo run
 
-# 发布编译（单 exe 约 500KB，release profile 开了 lto）
+# 发布编译（单 exe 约 1MB，release profile 开了 lto + debuginfo）
 cargo build --release
 
 # 测试（纯逻辑：配置层 TOML 解析/校验/保注释写回，state 三态查表，overlay 圆点光栅化）
@@ -122,6 +122,8 @@ v0.11 起配置是**单一权威状态**，不要绕开它直接读文件：
 ## 发布（手动流程）
 
 无 CI。发版同步改 `Cargo.toml` `version` + git commit「版本 vX.Y.Z」，GitHub Releases 手动传 exe（README 指向 latest 直链）。托盘「关于」对话框版本号动态取自 Cargo 版本。
+
+**长期运行实例的启动方式**：调试/部署后要让程序留在后台，必须用 `tools/start_detached.ps1`（内部 `CREATE_BREAKAWAY_FROM_JOB`）。不要直接 `Start-Process`——从 Agent/豆包工作区 shell 启动的进程会落在该会话的 Job 里，会话结束/Job 终止时主进程和看门狗会被一起杀掉，表现为无 `crash.log`、无 `WATCHDOG exit_code`、无 `EXIT` 的“自杀”。
 
 ## 文档与坑
 
